@@ -1,0 +1,170 @@
+# skillmanager
+
+A terminal tool that finds every agent skill on your machine — Claude Code,
+OpenCode, Codex, Cursor, Copilot, Gemini CLI and friends — shows them in one
+tree, and switches them off and on with lazygit-style keys.
+
+Skills are directories containing a `SKILL.md`. Agents discover them by looking
+in fixed folders, so "off" means *the folder is not where the agent looks*.
+skillmanager does that by moving the skill into a quarantine, recording the move in
+a journal, and moving it back on request. Nothing is ever deleted.
+
+```text
+ 󰍒 skillmanager  ✔ 6 on  ✘ 0 off   6 skills · 4 sources · 10 projects   󱎫 211ms
+──────────────────────────────────────────────────────────────────────────────────
+╭────────────────────────────╮╭───────────────────────────────────────────────╮
+│▌ Sources             󰅐   3 ││  Skills  OpenCode  󰈲 web                      │
+│▌󰅐 󰀄 User scope         2 ││▌ ✔ smart-agent-workflow  A disciplined plan…  │
+│   └ 󰘧 Claude Code       2 ││  ✔ token-economy          Minimize tokens  ⚿  │
+│   └ 󰘧 OpenCode          4 ││  ✘ deploy-notes           disabled — old flow │
+│ 󰅐 󰀄 7aseb  Rust          4 ││                                               │
+│   └ 󰘧 OpenCode          4 ││                                               │
+╰────────────────────────────╯╰───────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────╮
+│  Preview  smart-agent-workflow                                               │
+│  # smart-agent-workflow                                                      │
+│  > A disciplined plan -> implement -> verify -> review loop …                │
+│  user · opencode · 1 file                                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ space toggle   a all off   u undo   / filter   e edit   r rescan   ? help   ✔ 2 on
+```
+
+## Install
+
+```bash
+make install          # go install ./cmd/skillmanager
+# or
+go build -o skillmanager ./cmd/skillmanager
+```
+
+Requires Go 1.24+. Nerd Font glyphs are the default; use `--icons ascii` or
+`icons = "ascii"` in the config if your font lacks them (`skillmanager glyphs`
+prints the whole table so you can check). The TUI uses adaptive colours, so it
+reads well on light and dark terminals.
+
+Design notes, architecture and the engineering decisions behind the code live in
+[`docs/skillmanager-architecture-and-design.md`](docs/skillmanager-architecture-and-design.md).
+
+## Use
+
+```bash
+skillmanager                       # interactive TUI
+skillmanager list                  # table of every skill and where it lives
+skillmanager list --json           # same, machine-readable
+skillmanager list --off            # only disabled skills
+skillmanager off deploy-notes      # disable by name (asks to narrow if ambiguous)
+skillmanager on deploy-notes       # restore it
+skillmanager restore --all         # empty the quarantine
+skillmanager restore --list        # what is currently disabled
+skillmanager doctor                # sources, agents per source, projects, permissions
+skillmanager scan                  # full rescan and a summary (--cached: don't scan)
+skillmanager glyphs                # icon table with codepoints
+```
+
+`off` and `on` accept `--scope user|project|admin` and `--provider <id>`, plus
+`--all` when a name matches more than one directory.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `↓` / `↑` | move |
+| `h` / `l`, `←` / `→` | collapse / expand, or switch pane |
+| `tab` | switch between the source tree and the skill list |
+| `space`, `x` | toggle the selected skill |
+| `a` | switch off every skill in view |
+| `u` | undo the last toggle |
+| `/` | filter by name or description, `esc` clears the query |
+| `e` | edit `SKILL.md` in `$EDITOR` |
+| `o` | open the skill folder |
+| `r` | rescan now, replacing the scan cache |
+| `g` / `G` | first / last row |
+| `?` | help |
+| `q`, `esc`, `ctrl+c` | quit |
+
+## What it knows about agents
+
+Discovery paths are data (`internal/discover/providers.toml`), so a new agent is
+a config entry, not a code change:
+
+| Directory | Read by |
+| --- | --- |
+| `~/.claude/skills`, `.claude/skills` | Claude Code, OpenCode, Cursor, Copilot |
+| `~/.agents/skills`, `.agents/skills` | Codex, OpenCode, Cursor, Gemini CLI, Copilot, pi |
+| `~/.config/opencode/skills`, `.opencode/skills` | OpenCode |
+| `~/.cursor/skills`, `.cursor/skills` | Cursor |
+| `~/.copilot/skills`, `.github/skills` | GitHub Copilot |
+| `~/.gemini/skills`, `.gemini/skills` | Gemini CLI |
+| `~/.codeium/windsurf/skills`, `.windsurf/skills` | Windsurf |
+| `~/.roo/skills`, `.roo/skills` | Roo Code |
+| `~/.pi/agent/skills`, `.pi/skills` | pi |
+
+Because the folders are shared, skillmanager manages **sources**, not agents: each
+row names the directory and the agents that read it, so disabling
+`~/.claude/skills` visibly affects Claude Code *and* the tools that read it too.
+
+Project-scoped skills are found by walking each configured project root down to
+`project_search_depth` (so `~/projects/client/app` is found even when `client`
+is not a repo), and by starting from the current git repository.
+
+The rest of your home directory is searched too: any directory named `skills` or
+`skill`, and any folder holding its own `SKILL.md`, is surfaced as "unclaimed"
+however deeply it is nested. That walk is what makes the tool honest — and it is
+why scans are cached for **9 hours** in `~/.cache/skillmanager/scan.json`. Press
+`r` (or pass `--refresh`) to replace the cache with a fresh walk; `scan` scans by
+default and `scan --cached` prints the cached snapshot without touching disk. The
+cache is dropped automatically when your config, provider table or journal
+changes.
+
+## Configuration
+
+`~/.config/skillmanager/config.toml` (all keys optional):
+
+```toml
+home_scan_depth    = -1               # -1 whole home, 0 disables, n bounds it
+project_search_depth = 3              # how deep to look for projects in a root
+project_scan_depth = 3                # monorepo nesting
+cache_ttl          = "9h"             # reuse a scan for this long ("0" disables)
+project_roots     = ["~/code", "~/dev", "~/projects"]
+icons             = "auto"            # auto | nerd | ascii | none
+quarantine        = ""                # default $XDG_STATE_HOME/skillmanager/disabled
+prune             = ["node_modules", "target", "dist", ".venv"]
+
+# treat an extra directory as a source
+[[extra_source]]
+provider = "claude-code"
+scope    = "user"
+path     = "~/work/skills"
+```
+
+Override the file with `SKILLMANAGER_CONFIG=/path/to/config.toml` (handy for tests
+and scripts).
+
+## How a toggle works
+
+1. The skill directory is fingerprinted (path + mode + content hash).
+2. It is moved to `$XDG_STATE_HOME/skillmanager/disabled/<scope>/<provider>/<source>/<skill>`
+   with `rename`, falling back to a verified copy across filesystems.
+3. The result is verified against the fingerprint; a mismatch rolls the move back.
+4. Only then is the move appended to `journal.json` (atomic write). If the
+   journal cannot be written, the move is rolled back.
+5. `on` reverses it and refuses to overwrite anything that reappeared; `restore --all`
+   does it for everything.
+
+Read-only sources are refused instead of failing mid-move, and most agents build
+their skill list at startup, so skillmanager reminds you to restart the session.
+
+## Development
+
+```bash
+make test     # go test ./...
+make vet
+make fmt
+```
+
+Layout: `cmd/skillmanager` is a thin entrypoint; `internal/app` wires discovery,
+journal and toggler together; `internal/discover` owns the provider table and
+filesystem scanning; `internal/toggle` owns reversible moves; `internal/tui` is
+the bubbletea front-end; `internal/catalog` is the snapshot everything renders
+from. Every filesystem call goes through `internal/fsx.FS`, so tests run against
+a temp directory.

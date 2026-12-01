@@ -1,0 +1,96 @@
+# Where each agent looks for skills, as documented by that agent (Nov 2026).
+# Paths are data: add a provider here (or in ~/.config/skillmanager/providers.toml)
+# instead of changing Go code. A provider's own paths are attributed to it; its
+# `compat` list names providers whose directories it also reads.
+version = 1
+
+[[provider]]
+id = "claude-code"
+name = "Claude Code"
+icon = "claude"
+homepage = "https://code.claude.com/docs/en/skills"
+user_paths = ["~/.claude/skills"]
+project_paths = [".claude/skills"]
+walks_up = false
+
+[[provider]]
+id = "agents"
+name = "agents (shared)"
+icon = "agents"
+homepage = "https://agentskills.io"
+user_paths = ["~/.agents/skills"]
+project_paths = [".agents/skills"]
+walks_up = true
+
+[[provider]]
+id = "opencode"
+name = "OpenCode"
+icon = "opencode"
+homepage = "https://opencode.ai/docs/skills"
+user_paths = ["~/.config/opencode/skills"]
+project_paths = [".opencode/skills"]
+walks_up = true
+compat = ["agents", "claude-code"]
+
+[[provider]]
+id = "codex"
+name = "Codex"
+icon = "openai"
+homepage = "https://developers.openai.com/codex/skills"
+user_paths = ["~/.agents/skills", "~/.codex/skills"]
+project_paths = [".agents/skills", ".codex/skills"]
+admin_paths = ["/etc/codex/skills"]
+walks_up = true
+
+[[provider]]
+id = "cursor"
+name = "Cursor"
+icon = "cursor"
+homepage = "https://cursor.com/docs/skills"
+user_paths = ["~/.cursor/skills"]
+project_paths = [".cursor/skills"]
+walks_up = true
+compat = ["agents", "claude-code", "codex"]
+
+[[provider]]
+id = "copilot"
+name = "GitHub Copilot"
+icon = "copilot"
+homepage = "https://docs.github.com/en/copilot"
+user_paths = ["~/.copilot/skills"]
+project_paths = [".github/skills"]
+compat = ["agents", "claude-code"]
+
+[[provider]]
+id = "gemini-cli"
+name = "Gemini CLI"
+icon = "gemini"
+homepage = "https://github.com/google-gemini/gemini-cli"
+user_paths = ["~/.gemini/skills"]
+project_paths = [".gemini/skills"]
+walks_up = true
+compat = ["agents"]
+
+[[provider]]
+id = "windsurf"
+name = "Windsurf"
+icon = "windsurf"
+user_paths = ["~/.codeium/windsurf/skills"]
+project_paths = [".windsurf/skills"]
+compat = ["agents"]
+
+[[provider]]
+id = "roo"
+name = "Roo Code"
+icon = "roo"
+user_paths = ["~/.roo/skills"]
+project_paths = [".roo/skills"]
+compat = ["agents"]
+
+[[provider]]
+id = "pi"
+name = "pi"
+icon = "pi"
+user_paths = ["~/.pi/agent/skills"]
+project_paths = [".pi/skills"]
+compat = ["agents"]
