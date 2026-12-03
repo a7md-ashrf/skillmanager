@@ -55,7 +55,7 @@ skillmanager list --off            # only disabled skills
 skillmanager off deploy-notes      # disable by name (asks to narrow if ambiguous)
 skillmanager on deploy-notes       # restore it
 skillmanager status <name>          # enabled/disabled/pending/damaged + which agents read it
-skillmanager restore --all         # empty the quarantine
+skillmanager restore --all         # restore every restorable skill (damaged entries are reported and skipped)
 skillmanager restore --list        # what is currently disabled
 skillmanager doctor                # sources, agents per source, projects, permissions, journal health
 skillmanager scan                  # full rescan and a summary (--cached: don't scan)
@@ -128,11 +128,11 @@ files are discovered; **the symlink is managed, never its target**; broken
 symlinks are skipped with a warning; symlink loops cannot hang the scan. That walk is what makes the tool honest — and it is
 why scans are cached for **9 hours** in `~/.cache/skillmanager/scan.json`. Press
 `r` (or pass `--refresh`) to replace the cache with a fresh walk; `scan` scans by
-default and `scan --cached` prints the cached snapshot without touching disk. The
-cache is dropped automatically when your config, provider table or journal
-changes, and when a known source root or `SKILL.md` changes (mtime+size) or a
-source is added/removed; only the 9h TTL + `r`/`--refresh` cover anything mtime
-can't see.
+default and `scan --cached` prints a valid cached snapshot when one exists.
+The cache is dropped automatically when your config, provider table or journal
+changes, when discovery roots change, and when a known source root, source
+parent, or `SKILL.md` changes (mtime+size) or a sibling source is added/removed;
+only the 9h TTL + `r`/`--refresh` cover anything mtime can't see.
 
 ## Configuration
 
@@ -146,7 +146,7 @@ cache_ttl          = "9h"             # reuse a scan for this long ("0" disables
 project_roots     = ["~/code", "~/dev", "~/projects"]
 icons             = "auto"            # auto | nerd | ascii | none
 undo_depth        = 50               # TUI undo history depth
-quarantine        = ""                # default $XDG_STATE_HOME/skillmanager/disabled
+quarantine        = ""                # default $XDG_STATE_HOME/skillmanager/disabled; relative paths are config-dir-relative and made absolute
 prune             = ["node_modules", "target", "dist", ".venv"]
 
 # treat an extra directory as a source
@@ -175,7 +175,7 @@ and scripts).
    ambiguous states are reported, never auto-deleted. See `skillmanager doctor`.
 6. `on` reverses it: the quarantined copy is checked against its recorded
    fingerprint, origin must not already exist, refusing to overwrite anything
-   that reappeared; `restore --all` does it for everything.
+   that reappeared; `restore --all` restores every restorable entry and reports damaged ones.
 
 Safe for concurrent use from a TUI and a chat agent at once. Read-only sources
 are refused instead of failing mid-move, and most agents build their skill list

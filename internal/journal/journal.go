@@ -195,7 +195,7 @@ func (s *Store) All() []Entry {
 func (s *Store) ByName(name string, scope skill.Scope) []Entry {
 	var out []Entry
 	for _, e := range s.All() {
-		if e.SkillName != name {
+		if !strings.EqualFold(e.SkillName, name) {
 			continue
 		}
 		if scope != "" && e.Scope != scope {
@@ -204,6 +204,67 @@ func (s *Store) ByName(name string, scope skill.Scope) []Entry {
 		out = append(out, e)
 	}
 	return out
+}
+
+// ResolveLegacyStorePaths rewrites relative StorePath values to absolute paths
+// when a quarantined copy can be found. Existing damaged entries are not
+// auto-repaired. roots are optional extra legacy bases (for example the
+// quarantine root); the current working directory and journal directory are
+// always tried. Nothing is moved or deleted.
+func (s *Store) ResolveLegacyStorePaths(fsys fsx.FS, roots ...string) error {
+	return s.WithLock(func(tx *Tx) error {
+		for _, e := range tx.Entries() {
+			if e.StorePath == "" || filepath.IsAbs(e.StorePath) || e.EffectiveState() == StateDamaged {
+				continue
+			}
+			if resolved := resolveLegacyStorePath(fsys, s.path, e.StorePath, roots...); resolved != "" {
+				e.StorePath = resolved
+				e.UpdatedAt = time.Now().UTC()
+				if err := tx.Put(e); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func resolveLegacyStorePath(fsys fsx.FS, journalPath, store string, roots ...string) string {
+	store = filepath.Clean(store)
+	var candidates []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		for _, existing := range candidates {
+			if existing == p {
+				return
+			}
+		}
+		candidates = append(candidates, p)
+	}
+	add(store)
+	if cwd, err := os.Getwd(); err == nil {
+		add(filepath.Join(cwd, store))
+	}
+	add(filepath.Join(filepath.Dir(journalPath), store))
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		add(filepath.Join(root, store))
+		add(filepath.Join(filepath.Dir(root), store))
+	}
+	for _, candidate := range candidates {
+		if fsx.Exists(fsys, candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // Damaged returns entries currently marked damaged, newest first.

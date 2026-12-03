@@ -11,7 +11,9 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"skillmanager/internal/app"
 	"skillmanager/internal/catalog"
+	"skillmanager/internal/config"
 	"skillmanager/internal/journal"
 	"skillmanager/internal/sanitize"
 	"skillmanager/internal/skill"
@@ -25,11 +27,31 @@ type toggleMsg struct {
 	err      error
 }
 
-type undoMsg struct{ err error }
+type undoMsg struct {
+	err       error
+	app       *app.App
+	reloadErr error
+}
 
 type bulkMsg struct {
-	changed int
-	err     error
+	changed   int
+	err       error
+	app       *app.App
+	reloadErr error
+}
+
+// reloadMsg carries a freshly built catalog snapshot back to the UI goroutine.
+// Commands never mutate m.app.Cat; Update swaps m.app atomically.
+type reloadMsg struct {
+	app *app.App
+	err error
+}
+
+func reloadCmd(cfg config.Config) tea.Cmd {
+	return func() tea.Msg {
+		a, err := app.LoadFresh(cfg)
+		return reloadMsg{app: a, err: err}
+	}
 }
 
 type externalMsg struct {
@@ -68,12 +90,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setStatus("undo failed: "+msg.err.Error(), false)
 			return m, nil
 		}
-		if err := m.app.Reload(); err != nil {
-			m.setStatus("rescan failed: "+err.Error(), false)
-			return m, nil
+		if msg.app != nil {
+			m.swapApp(msg.app)
 		}
 		m.rebuild()
 		m.setStatus("undone", true)
+		if msg.reloadErr != nil {
+			m.setStatus("undone, but rescan failed: "+msg.reloadErr.Error(), false)
+		}
 		return m, nil
 
 	case bulkMsg:
@@ -84,12 +108,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A bulk change cannot be replayed as one step, so a later `u` would
 		// undo an unrelated earlier toggle.
 		m.undo = nil
-		if err := m.app.Reload(); err != nil {
-			m.setStatus("rescan failed: "+err.Error(), false)
-			return m, nil
+		if msg.app != nil {
+			m.swapApp(msg.app)
 		}
 		m.rebuild()
 		m.setStatus(fmt.Sprintf("disabled %d skills", msg.changed), msg.changed > 0)
+		if msg.reloadErr != nil {
+			m.setStatus(fmt.Sprintf("disabled %d skills, but rescan failed: %v", msg.changed, msg.reloadErr), false)
+		}
+		return m, nil
+
+	case reloadMsg:
+		if msg.err != nil {
+			m.setStatus("rescan failed: "+msg.err.Error(), false)
+			return m, nil
+		}
+		m.swapApp(msg.app)
+		m.rebuild()
+		m.setStatus(fmt.Sprintf("rescanned: %d skills in %dms", m.app.Cat.Stats.Skills, m.app.Cat.DurationMS), true)
 		return m, nil
 
 	case externalMsg:
@@ -184,12 +220,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "u":
 		return m.undoLast()
 	case "r":
-		if err := m.app.Reload(); err != nil {
-			m.setStatus("rescan failed: "+err.Error(), false)
-			return m, nil
-		}
-		m.rebuild()
-		m.setStatus(fmt.Sprintf("rescanned: %d skills in %dms", m.app.Cat.Stats.Skills, m.app.Cat.DurationMS), true)
+		m.setStatus("refreshing…", true)
+		return m, reloadCmd(m.app.Cfg)
 	case "/":
 		m.filtering = true
 		m.filter.Focus()
@@ -259,20 +291,19 @@ func (m *Model) toggleSelected() (tea.Model, tea.Cmd) {
 		m.setStatus(sk.Name+" lives in a read-only directory", false)
 		return m, nil
 	}
-	return m, m.toggleCmd(sk)
+	var agents []string
+	if src, ok := m.app.Cat.SourceByKey(sk.SourceKey); ok {
+		agents = catalog.Readers(src)
+	}
+	return m, m.toggleCmd(sk, agents)
 }
 
-func (m *Model) toggleCmd(sk skill.Skill) tea.Cmd {
+func (m *Model) toggleCmd(sk skill.Skill, agents []string) tea.Cmd {
 	tog := m.app.Toggler
 	jr := m.app.Journal
-	// Reload + re-derive + mutate ALL inside the async cmd (not on the UI
-	// thread): another process may have changed the journal since last render.
+	// The command does I/O and returns data only. Catalog mutation happens in
+	// Update on the UI goroutine; commands never touch m.app.Cat.
 	return func() tea.Msg {
-		m.app.Cat.Finalize(jr.All()) // reload journal before mutation
-		var agents []string
-		if src, ok := m.app.Cat.SourceByKey(sk.SourceKey); ok {
-			agents = catalog.Readers(src)
-		}
 		if sk.Enabled {
 			entry, err := tog.Disable(sk)
 			return toggleMsg{skill: sk, entry: entry, disabled: true, agents: agents, err: err}
@@ -328,6 +359,7 @@ func (m *Model) disableAllInView() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	tog := m.app.Toggler
+	cfg := m.app.Cfg
 	return m, func() tea.Msg {
 		changed := 0
 		for _, sk := range targets {
@@ -335,7 +367,8 @@ func (m *Model) disableAllInView() (tea.Model, tea.Cmd) {
 				changed++
 			}
 		}
-		return bulkMsg{changed: changed}
+		a, err := app.LoadFresh(cfg)
+		return bulkMsg{changed: changed, app: a, reloadErr: err}
 	}
 }
 
@@ -347,13 +380,19 @@ func (m *Model) undoLast() (tea.Model, tea.Cmd) {
 	op := m.undo[len(m.undo)-1]
 	m.undo = m.undo[:len(m.undo)-1]
 	tog := m.app.Toggler
-	m.app.Cat.Finalize(m.app.Journal.All()) // reload before undo
+	cfg := m.app.Cfg
 	return m, func() tea.Msg {
+		var err error
 		if op.wasDisable {
-			return undoMsg{err: tog.Enable(op.entry)}
+			err = tog.Enable(op.entry)
+		} else {
+			_, err = tog.Disable(op.skill)
 		}
-		_, err := tog.Disable(op.skill)
-		return undoMsg{err: err}
+		if err != nil {
+			return undoMsg{err: err}
+		}
+		a, reloadErr := app.LoadFresh(cfg)
+		return undoMsg{app: a, reloadErr: reloadErr}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -34,7 +35,7 @@ Usage:
   skillmanager list [flags]        list skills (human or --json)
   skillmanager off <name>          disable a skill (moves it to quarantine)
   skillmanager on <name>           re-enable a skill
-  skillmanager restore --all       restore everything from quarantine
+  skillmanager restore --all       restore every restorable skill (damaged entries are reported and skipped)
   skillmanager status <name>       enabled/disabled/pending/damaged + readers
   skillmanager scan                refresh and summarise discovery
   skillmanager doctor              diagnose paths, agents, permissions, journal
@@ -92,7 +93,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case "tui":
 			return cmdTUI(stdin, stdout, stderr)
 		default:
-			fmt.Fprintf(stderr, "skillmanager: unknown command %q\n\n%s", args[0], usage)
+			fmt.Fprintf(stderr, "skillmanager: unknown command %q\n\n%s", safe(args[0]), usage)
 			return 2
 		}
 	}
@@ -136,24 +137,29 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	if *iconsFlag != "" {
 		cfg.Icons = *iconsFlag
 	}
+	scope, err := parseListScope(*scopeFlag)
+	if err != nil {
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
+		return 2
+	}
 	st, err := load(cfg, *refresh)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 
-	cat := st.cat.Filter(parseScope(*scopeFlag), *providerFlag, *agentFlag, *offOnly)
+	cat := st.cat.Filter(scope, *providerFlag, *agentFlag, *offOnly)
 
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(cat); err != nil {
-			fmt.Fprintln(stderr, "skillmanager:", err)
+			fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 			return 1
 		}
 		return 0
@@ -177,10 +183,10 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 				mark,
 				ic.Status(sk.Enabled),
 				sk.Scope.Label(),
-				sanitize.Line(src.ProviderName),
-				sanitize.Line(sk.Name),
+				safe(src.ProviderName),
+				safe(sk.Name),
 				truncate(sk.Description, 44),
-				strings.Join(src.Agents, ", "),
+				safeJoin(src.Agents),
 			)
 		}
 	}
@@ -204,11 +210,11 @@ func cmdScan(args []string, stdout, stderr io.Writer) int {
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	st, err := load(cfg, !*cached)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 	if *asJSON {
@@ -217,14 +223,14 @@ func cmdScan(args []string, stdout, stderr io.Writer) int {
 		_ = enc.Encode(st.cat.Stats)
 		return 0
 	}
-	fmt.Fprintf(stdout, "home       %s\n", st.cat.Home)
+	fmt.Fprintf(stdout, "home       %s\n", safe(st.cat.Home))
 	fmt.Fprintf(stdout, "config     %s\n", displayConfigPath(cfg))
 	fmt.Fprintf(stdout, "sources    %d\n", st.cat.Stats.Sources)
 	fmt.Fprintf(stdout, "projects   %d\n", st.cat.Stats.Projects)
 	fmt.Fprintf(stdout, "skills     %d (%d on, %d off)\n", st.cat.Stats.Skills, st.cat.Stats.Enabled, st.cat.Stats.Disabled)
-	fmt.Fprintf(stdout, "agents     %s\n", strings.Join(st.cat.Stats.Agents, ", "))
+	fmt.Fprintf(stdout, "agents     %s\n", safeJoin(st.cat.Stats.Agents))
 	fmt.Fprintf(stdout, "took       %dms\n", st.cat.DurationMS)
-	fmt.Fprintf(stdout, "cache      %s (ttl %s)\n", cacheState(st.cat), cfg.CacheTTL)
+	fmt.Fprintf(stdout, "cache      %s (ttl %s)\n", cacheState(st.cat), safe(cfg.CacheTTL))
 	printWarnings(stdout, st.cat.Warnings)
 	return 0
 }
@@ -240,11 +246,11 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	st, err := load(cfg, *refresh)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 	ic := st.icons
@@ -254,7 +260,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	if *fix {
 		notes, err := st.jrn.RecoverWith(fsx.New(), journal.VerifyDeep)
 		if err != nil {
-			fmt.Fprintln(stderr, "skillmanager: recovery:", err)
+			fmt.Fprintln(stderr, "skillmanager: recovery:", safeErr(err))
 		} else {
 			recoverNotes = notes
 		}
@@ -265,6 +271,12 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		journalState[e.EffectiveState()]++
 	}
 	damaged := st.jrn.Damaged()
+	var relativeStore []journal.Entry
+	for _, e := range st.jrn.All() {
+		if e.StorePath != "" && !filepath.IsAbs(e.StorePath) {
+			relativeStore = append(relativeStore, e)
+		}
+	}
 
 	if *jsonOut {
 		emitJSON(stdout, map[string]any{
@@ -272,7 +284,8 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			"journal_path": st.jrn.Path(), "journal_version": st.jrn.FileVersion(),
 			"journal_lock": st.jrn.LockPath(), "journal_entries": len(st.jrn.All()),
 			"journal_states": journalState, "damaged": damaged,
-			"quarantine": cfg.QuarantineRoot(), "cache": cache.Path(),
+			"relative_store_paths": relativeStore,
+			"quarantine":           cfg.QuarantineRoot(), "cache": cache.Path(),
 			"cache_state": cacheState(st.cat), "agents": st.cat.Stats.Agents,
 			"projects": st.cat.Stats.Projects, "warnings": st.cat.Warnings,
 			"recovery": recoverNotes, "fix": *fix,
@@ -280,13 +293,13 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintf(stdout, "home        %s\n", st.cat.Home)
+	fmt.Fprintf(stdout, "home        %s\n", safe(st.cat.Home))
 	fmt.Fprintf(stdout, "config      %s\n", displayConfigPath(cfg))
-	fmt.Fprintf(stdout, "journal     %s (%d entries, version %d)\n", cfg.JournalPath(), len(st.jrn.All()), st.jrn.FileVersion())
-	fmt.Fprintf(stdout, "lock        %s\n", st.jrn.LockPath())
-	fmt.Fprintf(stdout, "quarantine  %s\n", cfg.QuarantineRoot())
-	fmt.Fprintf(stdout, "cache       %s (%s)\n", cache.Path(), cacheState(st.cat))
-	fmt.Fprintf(stdout, "agents      %s\n", strings.Join(st.cat.Stats.Agents, ", "))
+	fmt.Fprintf(stdout, "journal     %s (%d entries, version %d)\n", safe(cfg.JournalPath()), len(st.jrn.All()), st.jrn.FileVersion())
+	fmt.Fprintf(stdout, "lock        %s\n", safe(st.jrn.LockPath()))
+	fmt.Fprintf(stdout, "quarantine  %s\n", safe(cfg.QuarantineRoot()))
+	fmt.Fprintf(stdout, "cache       %s (%s)\n", safe(cache.Path()), cacheState(st.cat))
+	fmt.Fprintf(stdout, "agents      %s\n", safeJoin(st.cat.Stats.Agents))
 	fmt.Fprintf(stdout, "projects    %d\n", st.cat.Stats.Projects)
 	if len(journalState) > 0 {
 		var parts []string
@@ -302,17 +315,24 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	if len(damaged) > 0 {
 		fmt.Fprintln(stdout, "damaged journal entries")
 		for _, e := range damaged {
-			fmt.Fprintf(stdout, "  %s %s\n    origin %s\n    store  %s\n", ic.Get("warn"), e.SkillName, e.OriginPath, e.StorePath)
+			fmt.Fprintf(stdout, "  %s %s\n    origin %s\n    store  %s\n", ic.Get("warn"), safe(e.SkillName), safe(e.OriginPath), safe(e.StorePath))
 		}
 		fmt.Fprintln(stdout, "  ambiguous states are never auto-repaired; `skillmanager doctor --fix` applies only safe repairs")
 	}
 	if len(recoverNotes) > 0 {
 		fmt.Fprintln(stdout, "recovery actions")
 		for _, n := range recoverNotes {
-			fmt.Fprintf(stdout, "  %s: %s %s\n", n.Skill, n.Action, n.Detail)
+			fmt.Fprintf(stdout, "  %s: %s %s\n", safe(n.Skill), safe(n.Action), safe(n.Detail))
 		}
 	}
-	if len(damaged) > 0 || len(recoverNotes) > 0 {
+	if len(relativeStore) > 0 {
+		fmt.Fprintln(stdout, "relative quarantine store paths")
+		for _, e := range relativeStore {
+			fmt.Fprintf(stdout, "  %s\n    store  %s\n", safe(e.SkillName), safe(e.StorePath))
+		}
+		fmt.Fprintln(stdout, "  run `skillmanager on <name>` from the original directory or move the quarantine to the configured absolute root; nothing is auto-moved")
+	}
+	if len(damaged) > 0 || len(recoverNotes) > 0 || len(relativeStore) > 0 {
 		fmt.Fprintln(stdout)
 	}
 
@@ -330,7 +350,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			flags += ic.Get("warn")
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n",
-			flags, src.Display, src.Scope.Label(), src.ProviderName, len(src.Skills), strings.Join(src.Agents, ", "))
+			flags, safe(src.Display), src.Scope.Label(), safe(src.ProviderName), len(src.Skills), safeJoin(src.Agents))
 	}
 	w.Flush()
 
@@ -344,7 +364,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			if label == "" {
 				label = "unknown"
 			}
-			fmt.Fprintf(stdout, "  %s %s  (%s)\n", ic.Get(p.Icon), p.Display, label)
+			fmt.Fprintf(stdout, "  %s %s  (%s)\n", ic.Get(p.Icon), safe(p.Display), safe(label))
 		}
 	}
 
@@ -360,7 +380,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	if len(broken) > 0 {
 		fmt.Fprintln(stdout, "\nunreadable skills")
 		for _, sk := range broken {
-			fmt.Fprintf(stdout, "  %s %s: %s\n", ic.Get("warn"), sk.Name, strings.Join(sk.Warnings, "; "))
+			fmt.Fprintf(stdout, "  %s %s: %s\n", ic.Get("warn"), safe(sk.Name), safe(strings.Join(sk.Warnings, "; ")))
 		}
 	}
 
@@ -398,24 +418,33 @@ func cmdGlyphs(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseScope(s string) skill.Scope {
+func parseScope(s string) (skill.Scope, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return "", nil
 	case "user":
-		return skill.ScopeUser
+		return skill.ScopeUser, nil
 	case "project":
-		return skill.ScopeProject
+		return skill.ScopeProject, nil
 	case "admin":
-		return skill.ScopeAdmin
+		return skill.ScopeAdmin, nil
 	default:
-		return ""
+		return "", fmt.Errorf("invalid --scope %q (want user|project|admin)", s)
 	}
+}
+
+func parseListScope(s string) (skill.Scope, error) {
+	if strings.TrimSpace(s) == "" || strings.EqualFold(strings.TrimSpace(s), "all") {
+		return "", nil
+	}
+	return parseScope(s)
 }
 
 func displayConfigPath(cfg config.Config) string {
 	if cfg.Path == "" {
 		return "(defaults)"
 	}
-	return xdg.Collapse(xdg.Home(), cfg.Path)
+	return safe(xdg.Collapse(xdg.Home(), cfg.Path))
 }
 
 func printWarnings(w io.Writer, warnings []string) {

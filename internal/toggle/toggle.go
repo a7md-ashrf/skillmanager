@@ -25,8 +25,15 @@ type Toggler struct {
 	Root string
 }
 
-// New builds a toggler rooted at root.
+// New builds a toggler rooted at root. The root is normalized to an absolute
+// path so journal entries are not cwd-dependent.
 func New(f fsx.FS, store *journal.Store, root string) *Toggler {
+	if root != "" {
+		if abs, err := filepath.Abs(root); err == nil {
+			root = abs
+		}
+		root = filepath.Clean(root)
+	}
 	return &Toggler{FS: f, Store: store, Root: root}
 }
 
@@ -88,6 +95,9 @@ func (t *Toggler) CheckDisable(sk skill.Skill) (string, error) {
 func (t *Toggler) CheckEnable(e journal.Entry) error {
 	if e.EffectiveState() == journal.StateDamaged {
 		return ErrDamaged{EntryID: e.ID, Detail: "entry is marked damaged"}
+	}
+	if resolved := t.resolveStorePath(e); resolved != "" {
+		e.StorePath = resolved
 	}
 	if !fsx.Exists(t.FS, e.StorePath) {
 		return ErrDamaged{EntryID: e.ID, Detail: "quarantined copy is missing: " + e.StorePath}
@@ -243,6 +253,9 @@ func (t *Toggler) Enable(e journal.Entry) error {
 		if e.EffectiveState() == journal.StateDamaged {
 			return ErrDamaged{EntryID: e.ID, Detail: "entry is marked damaged; inspect with `skillmanager doctor`; nothing restored"}
 		}
+		if resolved := t.resolveStorePath(e); resolved != "" {
+			e.StorePath = resolved
+		}
 		if !fsx.Exists(t.FS, e.StorePath) {
 			return ErrDamaged{EntryID: e.ID, Detail: "quarantined copy is missing: " + e.StorePath}
 		}
@@ -320,6 +333,47 @@ func skillResolvable(fsys fsx.FS, e journal.Entry) bool {
 	return true
 }
 
+func (t *Toggler) resolveStorePath(e journal.Entry) string {
+	if e.StorePath == "" {
+		return ""
+	}
+	if filepath.IsAbs(e.StorePath) {
+		return filepath.Clean(e.StorePath)
+	}
+	store := filepath.Clean(e.StorePath)
+	var candidates []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		for _, existing := range candidates {
+			if existing == p {
+				return
+			}
+		}
+		candidates = append(candidates, p)
+	}
+	add(store)
+	if cwd, err := os.Getwd(); err == nil {
+		add(filepath.Join(cwd, store))
+	}
+	add(filepath.Join(t.Root, store))
+	add(filepath.Join(filepath.Dir(t.Root), store))
+	if t.Store != nil {
+		add(filepath.Join(filepath.Dir(t.Store.Path()), store))
+	}
+	for _, candidate := range candidates {
+		if fsx.Exists(t.FS, candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
 func findEntry(entries []journal.Entry, id string) (journal.Entry, bool) {
 	for _, e := range entries {
 		if e.ID == id {
@@ -330,7 +384,8 @@ func findEntry(entries []journal.Entry, id string) (journal.Entry, bool) {
 }
 
 // RestoreAll enables every journal entry, reporting per-entry failures instead
-// of stopping at the first one. Damaged entries are attempted and reported.
+// of stopping at the first one. Damaged entries are reported and skipped;
+// nothing is auto-repaired.
 func (t *Toggler) RestoreAll() (restored int, errs []error) {
 	for _, e := range t.Store.All() {
 		if e.EffectiveState() == journal.StateDamaged {

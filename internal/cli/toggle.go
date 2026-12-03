@@ -88,19 +88,30 @@ func cmdOff(args []string, stdout, stderr io.Writer) int {
 	}
 	name := fs.Arg(0)
 
+	scope, scopeErr := parseScope(*scopeFlag)
+	if scopeErr != nil {
+		if *jsonOut {
+			report := MutationReport{Action: "disable", DryRun: *dryRun, Results: []MutationResult{}, Errors: []string{scopeErr.Error()}}
+			emitJSON(stdout, report)
+		} else {
+			fmt.Fprintln(stderr, "skillmanager:", safeErr(scopeErr))
+		}
+		return 2
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	// Toggling acts on real directories, so it always scans instead of trusting
 	// a cached snapshot.
 	st, err := load(cfg, true)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 
-	matches := matchSkills(st.cat.Skills(), name, parseScope(*scopeFlag), *providerFlag)
+	matches := matchSkills(st.cat.Skills(), name, scope, *providerFlag)
 	var enabled []skill.Skill
 	for _, m := range matches {
 		if m.Enabled {
@@ -126,7 +137,7 @@ func cmdOff(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut {
 			emitJSON(stdout, report)
 		} else {
-			fmt.Fprintln(stderr, "skillmanager:", msg)
+			fmt.Fprintln(stderr, "skillmanager:", safe(msg))
 		}
 		return 1
 	}
@@ -145,7 +156,7 @@ func cmdOff(args []string, stdout, stderr io.Writer) int {
 		var b strings.Builder
 		fmt.Fprintf(&b, "%q matches %d places — narrow it or pass --all:\n", name, len(enabled))
 		for _, m := range enabled {
-			fmt.Fprintf(&b, "  %s %s %s\n", m.Scope.Label(), m.Provider, m.Dir)
+			fmt.Fprintf(&b, "  %s %s %s\n", m.Scope.Label(), safe(m.Provider), safe(m.Dir))
 		}
 		return fail(strings.TrimRight(b.String(), "\n"))
 	}
@@ -203,14 +214,14 @@ func cmdOff(args []string, stdout, stderr io.Writer) int {
 			if r.DryRun {
 				verb = "would off"
 			}
-			fmt.Fprintf(stdout, "%s  %-8s %-14s %s\n", verb, r.Scope, r.Provider, r.Skill)
-			fmt.Fprintf(stdout, "     moved to %s\n", r.StorePath)
+			fmt.Fprintf(stdout, "%s  %-8s %-14s %s\n", verb, r.Scope, safe(r.Provider), safe(r.Skill))
+			fmt.Fprintf(stdout, "     moved to %s\n", safe(r.StorePath))
 			if len(r.AffectsAgents) > 0 {
-				fmt.Fprintf(stdout, "     affects %s\n", strings.Join(r.AffectsAgents, ", "))
+				fmt.Fprintf(stdout, "     affects %s\n", safeJoin(r.AffectsAgents))
 			}
 		}
 		for _, e := range report.Errors {
-			fmt.Fprintln(stderr, "skillmanager:", e)
+			fmt.Fprintln(stderr, "skillmanager:", safe(e))
 		}
 		if len(report.Results) > 0 && !*dryRun {
 			fmt.Fprintln(stdout, "\nMost agents build their skill list at startup: restart the session to apply.")
@@ -241,18 +252,29 @@ func cmdOn(args []string, stdout, stderr io.Writer) int {
 	}
 	name := fs.Arg(0)
 
+	scope, scopeErr := parseScope(*scopeFlag)
+	if scopeErr != nil {
+		if *jsonOut {
+			report := MutationReport{Action: "enable", DryRun: *dryRun, Results: []MutationResult{}, Errors: []string{scopeErr.Error()}}
+			emitJSON(stdout, report)
+		} else {
+			fmt.Fprintln(stderr, "skillmanager:", safeErr(scopeErr))
+		}
+		return 2
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	st, err := load(cfg, true)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 
 	agentSel := *agentFlag
-	entries := filterEntries(st.jrn.ByName(name, parseScope(*scopeFlag)), *providerFlag)
+	entries := filterEntries(st.jrn.ByName(name, scope), *providerFlag)
 	if agentSel != "" {
 		// Restoring is inherently global; an agent filter can only narrow which
 		// entries are considered, never make it per-agent.
@@ -271,7 +293,7 @@ func cmdOn(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut {
 			emitJSON(stdout, report)
 		} else {
-			fmt.Fprintln(stderr, "skillmanager:", msg)
+			fmt.Fprintln(stderr, "skillmanager:", safe(msg))
 		}
 		return 1
 	}
@@ -283,7 +305,7 @@ func cmdOn(args []string, stdout, stderr io.Writer) int {
 		var b strings.Builder
 		fmt.Fprintf(&b, "%q matches %d quarantine entries — pass --all or narrow it:\n", name, len(entries))
 		for _, e := range entries {
-			fmt.Fprintf(&b, "  %s %s %s %s\n", e.Scope.Label(), e.Provider, e.DisabledAt.Local().Format("2006-01-02 15:04"), e.OriginPath)
+			fmt.Fprintf(&b, "  %s %s %s %s\n", e.Scope.Label(), safe(e.Provider), e.DisabledAt.Local().Format("2006-01-02 15:04"), safe(e.OriginPath))
 		}
 		return fail(strings.TrimRight(b.String(), "\n"))
 	}
@@ -330,14 +352,14 @@ func cmdOn(args []string, stdout, stderr io.Writer) int {
 			if r.DryRun {
 				verb = "would on"
 			}
-			fmt.Fprintf(stdout, "%s   %-8s %-14s %s\n", verb, r.Scope, r.Provider, r.Skill)
-			fmt.Fprintf(stdout, "     restored to %s\n", r.Origin)
+			fmt.Fprintf(stdout, "%s   %-8s %-14s %s\n", verb, r.Scope, safe(r.Provider), safe(r.Skill))
+			fmt.Fprintf(stdout, "     restored to %s\n", safe(r.Origin))
 			if len(r.AffectsAgents) > 0 {
-				fmt.Fprintf(stdout, "     affects %s\n", strings.Join(r.AffectsAgents, ", "))
+				fmt.Fprintf(stdout, "     affects %s\n", safeJoin(r.AffectsAgents))
 			}
 		}
 		for _, e := range report.Errors {
-			fmt.Fprintln(stderr, "skillmanager:", e)
+			fmt.Fprintln(stderr, "skillmanager:", safe(e))
 		}
 	}
 	if len(report.Errors) > 0 {
@@ -355,7 +377,7 @@ func emitJSON(w io.Writer, v any) {
 func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	all := fs.Bool("all", false, "restore every quarantined skill")
+	all := fs.Bool("all", false, "restore every restorable skill; damaged entries are reported and skipped")
 	list := fs.Bool("list", false, "show quarantine contents")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
@@ -363,13 +385,13 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	// Toggling acts on real directories, so it always scans instead of trusting
 	// a cached snapshot.
 	st, err := load(cfg, true)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 
@@ -382,7 +404,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "SCOPE\tPROVIDER\tSTATE\tSKILL\tDISABLED\tORIGIN")
 		for _, e := range entries {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", e.Scope.Label(), e.Provider, e.EffectiveState(), e.SkillName, e.DisabledAt.Local().Format("2006-01-02 15:04"), e.OriginPath)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", e.Scope.Label(), safe(e.Provider), e.EffectiveState(), safe(e.SkillName), e.DisabledAt.Local().Format("2006-01-02 15:04"), safe(e.OriginPath))
 		}
 		w.Flush()
 		return 0
@@ -390,11 +412,16 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 
 	tg := toggle.New(fsx.New(), st.jrn, cfg.QuarantineRoot())
 	if *all {
+		skippedDamaged := len(st.jrn.Damaged())
 		restored, errs := tg.RestoreAll()
 		for _, err := range errs {
-			fmt.Fprintln(stderr, "skillmanager:", err)
+			fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		}
-		fmt.Fprintf(stdout, "restored %d skill(s)\n", restored)
+		if skippedDamaged > 0 {
+			fmt.Fprintf(stdout, "restored %d skill(s), skipped %d damaged\n", restored, skippedDamaged)
+		} else {
+			fmt.Fprintf(stdout, "restored %d skill(s)\n", restored)
+		}
 		if len(errs) > 0 {
 			return 1
 		}
@@ -404,17 +431,17 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	name := fs.Arg(0)
 	matches := filterEntries(st.jrn.ByName(name, ""), "")
 	if len(matches) == 0 {
-		fmt.Fprintf(stderr, "skillmanager: %q is not in quarantine\n", name)
+		fmt.Fprintf(stderr, "skillmanager: %q is not in quarantine\n", safe(name))
 		return 1
 	}
 	failed := 0
 	for _, e := range matches {
 		if err := tg.Enable(e); err != nil {
-			fmt.Fprintf(stderr, "skillmanager: %s: %v\n", e.SkillName, err)
+			fmt.Fprintf(stderr, "skillmanager: %s: %v\n", safe(e.SkillName), safeErr(err))
 			failed++
 			continue
 		}
-		fmt.Fprintf(stdout, "on   %s\n", e.OriginPath)
+		fmt.Fprintf(stdout, "on   %s\n", safe(e.OriginPath))
 	}
 	if failed > 0 {
 		return 1

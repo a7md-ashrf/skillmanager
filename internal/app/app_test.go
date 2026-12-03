@@ -218,3 +218,46 @@ func TestFingerprintComputedAfterRecoveryAndVersionV2(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCacheSeesNewSiblingSource(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(home)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	writeSkill := func(name string) {
+		dir := filepath.Join(home, ".claude", "skills", "teams", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "---\nname: " + name + "\ndescription: " + name + " does things\n---\n\n# " + name + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill("release")
+	cfg := config.Default()
+	cfg.ProjectRoots = nil
+
+	first, err := Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first
+	writeSkill("fresh")
+
+	second, err := Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, sk := range second.Cat.Skills() {
+		if sk.Name == "fresh" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("cached scan missed a new sibling source; skills=%+v", second.Cat.Skills())
+	}
+}

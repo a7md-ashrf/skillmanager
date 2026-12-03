@@ -212,11 +212,8 @@ func listTree(f FS, root string) ([]string, error) {
 		return []string{"."}, nil
 	}
 	out = append(out, ".") // the root itself, so its permissions are hashed
-	var walk func(dir, prefix string, depth int) error
-	walk = func(dir, prefix string, depth int) error {
-		if depth > 32 {
-			return nil
-		}
+	var walk func(dir, prefix string) error
+	walk = func(dir, prefix string) error {
 		entries, err := f.ReadDir(dir)
 		if err != nil {
 			return err
@@ -231,13 +228,13 @@ func listTree(f FS, root string) ([]string, error) {
 			if err != nil || cfi.Mode()&os.ModeSymlink != 0 || !cfi.IsDir() {
 				continue
 			}
-			if err := walk(filepath.Join(dir, e.Name()), rel, depth+1); err != nil {
+			if err := walk(filepath.Join(dir, e.Name()), rel); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := walk(root, "", 0); err != nil {
+	if err := walk(root, ""); err != nil {
 		return nil, err
 	}
 	return out, nil

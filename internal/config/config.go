@@ -93,6 +93,7 @@ func Load() (Config, error) {
 	if override := os.Getenv("SKILLMANAGER_CONFIG"); override != "" {
 		path = xdg.Expand(override)
 	}
+	path = absClean(path)
 	cfg.Path = path
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
@@ -124,9 +125,38 @@ func (c Config) CacheDuration() time.Duration {
 // QuarantineRoot is where disabled skills live when the config does not say.
 func (c Config) QuarantineRoot() string {
 	if c.Quarantine != "" {
-		return xdg.Expand(c.Quarantine)
+		return resolveConfigPath(c.Quarantine, c.Path)
 	}
-	return filepath.Join(xdg.StateDir(), "disabled")
+	return absClean(filepath.Join(xdg.StateDir(), "disabled"))
+}
+
+// resolveConfigPath expands ~ and makes p absolute. Relative paths in a config
+// file are relative to that file's directory, not to the caller's cwd.
+func resolveConfigPath(p, configPath string) string {
+	p = xdg.Expand(strings.TrimSpace(p))
+	if p == "" {
+		return p
+	}
+	if filepath.IsAbs(p) {
+		return absClean(p)
+	}
+	base := "."
+	if configPath != "" {
+		base = filepath.Dir(configPath)
+	} else if cwd, err := os.Getwd(); err == nil {
+		base = cwd
+	}
+	return absClean(filepath.Join(base, p))
+}
+
+func absClean(p string) string {
+	if p == "" {
+		return p
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
 }
 
 // JournalPath is the file recording every disabled skill.

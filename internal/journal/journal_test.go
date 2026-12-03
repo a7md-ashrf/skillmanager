@@ -352,3 +352,34 @@ func TestEnableStillVerifiesFingerprint(t *testing.T) {
 	_ = VerifyCheap
 	_ = VerifyDeep
 }
+
+func TestResolveLegacyRelativeStorePath(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(filepath.Join(dir, "journal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(dir, "relq", "alpha")
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "SKILL.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e := mkEntry("e", "alpha")
+	e.StorePath = filepath.Join("relq", "alpha")
+	e.OriginPath = filepath.Join(dir, "origin", "alpha")
+	if err := store.Add(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ResolveLegacyStorePaths(fsx.New()); err != nil {
+		t.Fatal(err)
+	}
+	entries := store.All()
+	if len(entries) != 1 || !filepath.IsAbs(entries[0].StorePath) {
+		t.Fatalf("legacy store path not resolved: %+v", entries)
+	}
+	if entries[0].StorePath != filepath.Clean(storeDir) {
+		t.Fatalf("resolved store = %s, want %s", entries[0].StorePath, storeDir)
+	}
+}

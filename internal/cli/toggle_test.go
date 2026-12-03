@@ -168,3 +168,106 @@ func TestStableExitCodes(t *testing.T) {
 		t.Fatalf("unknown command code=%d", code)
 	}
 }
+
+func TestRelativeQuarantineRootIsNotCwdDependent(t *testing.T) {
+	home := sandbox(t, "alpha", ".claude/skills")
+	configDir := filepath.Join(home, ".config", "skillmanager")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.toml"), []byte("quarantine = \"relq\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	workA := filepath.Join(home, "workA")
+	workB := filepath.Join(home, "workB")
+	if err := os.MkdirAll(workA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(workA)
+	if code, _, errs := runCLI("off", "alpha"); code != 0 {
+		t.Fatalf("off failed code=%d err=%s", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "relq", "user", "claude-code")); err != nil {
+		t.Fatalf("relative quarantine not resolved against config dir: %v", err)
+	}
+
+	t.Chdir(workB)
+	if code, _, errs := runCLI("on", "alpha"); code != 0 {
+		t.Fatalf("on from another cwd failed code=%d err=%s", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "alpha", "SKILL.md")); err != nil {
+		t.Fatalf("skill not restored: %v", err)
+	}
+}
+
+func TestOnAndStatusMatchCaseInsensitivelyLikeOff(t *testing.T) {
+	home := sandbox(t, "alpha", ".claude/skills")
+	skillPath := filepath.Join(home, ".claude", "skills", "alpha", "SKILL.md")
+	if code, _, errs := runCLI("off", "ALPHA"); code != 0 {
+		t.Fatalf("off failed code=%d err=%s", code, errs)
+	}
+	if code, _, errs := runCLI("on", "aLpHa"); code != 0 {
+		t.Fatalf("on mixed-case failed code=%d err=%s", code, errs)
+	}
+	if _, err := os.Stat(skillPath); err != nil {
+		t.Fatalf("mixed-case on did not restore: %v", err)
+	}
+	// Disable again, then status with a different case.
+	if code, _, errs := runCLI("off", "alpha"); code != 0 {
+		t.Fatalf("off again failed code=%d err=%s", code, errs)
+	}
+	if code, _, errs := runCLI("status", "ALPHA"); code != 0 {
+		t.Fatalf("status mixed-case failed code=%d err=%s", code, errs)
+	}
+}
+
+func TestInvalidScopeIsRejectedBeforeMutation(t *testing.T) {
+	home := sandbox(t, "alpha", ".claude/skills")
+	skillPath := filepath.Join(home, ".claude", "skills", "alpha", "SKILL.md")
+	if code, _, errs := runCLI("off", "alpha", "--scope", "bogus"); code != 2 {
+		t.Fatalf("off invalid scope code=%d err=%s", code, errs)
+	}
+	if _, err := os.Stat(skillPath); err != nil {
+		t.Fatalf("invalid scope moved source: %v", err)
+	}
+	if code, _, errs := runCLI("list", "--scope", "bogus"); code != 2 {
+		t.Fatalf("list invalid scope code=%d err=%s", code, errs)
+	}
+	if code, _, errs := runCLI("status", "alpha", "--scope", "bogus"); code != 2 {
+		t.Fatalf("status invalid scope code=%d err=%s", code, errs)
+	}
+	if code, _, errs := runCLI("list", "--scope", "all"); code != 0 {
+		t.Fatalf("list scope all should work code=%d err=%s", code, errs)
+	}
+}
+
+func TestTextOutputStripsTerminalControlSequences(t *testing.T) {
+	name := "\x1b[2Jpwned\x1b]52;c;Zm9v\x07"
+	home := sandbox(t, name, ".claude/skills")
+	_ = home
+	if code, out, errs := runCLI("off", name); code != 0 {
+		t.Fatalf("off hostile name failed code=%d err=%q", code, errs)
+	} else if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || strings.Contains(errs, "\x1b") || strings.Contains(errs, "\x07") {
+		t.Fatalf("off leaked control bytes out=%q err=%q", out, errs)
+	}
+	if code, out, errs := runCLI("status", name); code != 0 {
+		t.Fatalf("status hostile name failed code=%d err=%q", code, errs)
+	} else if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || strings.Contains(errs, "\x1b") || strings.Contains(errs, "\x07") {
+		t.Fatalf("status leaked control bytes out=%q err=%q", out, errs)
+	}
+	if code, out, errs := runCLI("restore", "--list"); code != 0 {
+		t.Fatalf("restore list failed code=%d err=%q", code, errs)
+	} else if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || strings.Contains(errs, "\x1b") || strings.Contains(errs, "\x07") {
+		t.Fatalf("restore leaked control bytes out=%q err=%q", out, errs)
+	}
+	// JSON is truthful and escapes controls; it must not emit raw ESC/BEL.
+	if code, out, _ := runCLI("status", name, "--json"); code != 0 {
+		t.Fatalf("json status failed code=%d", code)
+	} else if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") {
+		t.Fatalf("json leaked raw control bytes %q", out)
+	}
+}

@@ -36,14 +36,16 @@ affects **every agent reading it**.
 - **Cache** `internal/cache` (`scan.json`, TTL `cache_ttl` 9h, `cache_ttl=0`
   off): key `app.fingerprint` + `cache.SourceSig`. **ordering:** open + recover
   journal → `fingerprint` → `cache.Load`/`Save` same key; no re-derive on clean
-  cache. `SourceSig`=stat source roots + `SKILL.md` + skills mtime+size sorted;
-  invalidate add/remove/edit; `off`/`on`/`status` always fresh; `r`/`--refresh`.
+  cache. `app.fingerprint` includes discovery-root mtimes. `SourceSig`=stat source
+  roots + parents + `SKILL.md` + skills + skill parents mtime+size sorted;
+  invalidate add/remove/edit + sibling sources; `off`/`on`/`status` always fresh;
+  `r`/`--refresh`.
 - **Scan is parallel** `scanParallel` bounded; Phase A parallel / Phase B serial
   merge preserving order-sensitive `claimed` + deterministic output + `warnMu`.
 - **Frontmatter** `internal/skill`: no-header OK; unterminated→body+error;
   `allowed-tools` seq or csv. **Sanitize** `internal/sanitize`: strip ANSI CSI/OSC
   + C0/C1; flatten multiline; applied once at display (names, desc, paths, link
-  targets, warnings, preview body).
+  targets, warnings, preview body; **CLI text**; TUI). JSON remains truthful.
 - **Catalog** `Finalize`: clear previously-attached disabled rows then re-attach;
   disabled row `SkillFromEntry`; **file-form** `Dir`=parent `Entry`=origin no
   synthesized `SKILL.md`; dir-form `Entry`=`SKILL.md`; `Symlink`; `Description`;
@@ -87,9 +89,12 @@ affects **every agent reading it**.
   `VerifyDeep` (+`HashTree`; `status`, `doctor --fix`, `on`). `app.Load`/`Reload`
   reconcile first; `pending`/`restoring`/`damaged` surfaced; `doctor`. **No
   `--force`.** No auto-delete. `applyToggle` reload + one `Finalize` + read once.
+  `RecoverMatchingWith` deep-verifies only selected entries (`status`) while cheap
+  reconciliation still covers all.
 - **`fsx.HashTree`:** sorted paths + root + `mode.Type()` + **`mode.Perm()`** +
   content sha256 + symlink target; **symlink root hashes link target string only**
-  (we move only the link). `fsx.Writable` uid/gid/ACL + platform. **`ErrDamaged`.**
+  (we move only the link); no arbitrary depth truncation. `fsx.Writable` uid/gid/ACL
+  + platform. **`ErrDamaged`.**
 
 ### Quarantine layout
 `<quarantine>/<scope>/<provider>/<source>-<hash6>/<safe-name>-<item-hash6>`;
@@ -97,7 +102,8 @@ deterministic; readable; collision-safe; `SafeSegment`. `symlink` moves link.
 
 ### CLI (stable contract; see docs/agent-usage.md + roadmap §Appendix C)
 `list`, `off`, `on`, `restore`, `status`, `scan`, `doctor`, `glyphs`, `version`,
-`tui`, `help`. `--json`. **exit `0`/`1`/`2`.** `off`/`on`: `--scope`,
+`tui`, `help`. `--json`. **exit `0`/`1`/`2`.** invalid `--scope` exits `2`.
+`off`/`on`: `--scope`,
 `--provider` (owner) **vs** `--agent` (reader; refuse shared unless
 `--all-readers`; `on` inherently global), `--all`, `--dry-run`, `--json`
 `{action,dry_run,results,errors}` result `{skill,scope,provider,source,state,
@@ -113,8 +119,9 @@ bubbletea 3-pane (Sources/Skills/Preview) + glamour; exact integer layout;
 `TestViewFitsEveryTerminalSize` + `TestViewPaintsFullBlackCanvas`; black canvas;
 adaptive `theme.go`; `internal/icons` Nerd+ASCII (`auto|nerd|ascii|none`,
 `SKILLMANAGER_ICONS`, `glyphs`); sanitized; **`space`/`x`, `a`, `u` (capped
-`undo_depth`, **reload journal before toggle+undo**, **async reload+mutate in
-`tea.Cmd` not UI thread**, single `Finalize`, `applyToggle` patch+Finalize),
+`undo_depth`, **reload journal before toggle+undo**, **async I/O in `tea.Cmd`;
+all catalog mutation/swaps in `Update`**, single `Finalize`, `applyToggle`
+patch+Finalize; reload builds a fresh `*app.App` and swaps it in `Update`),
 `r`, `/`, `e`(`$EDITOR`/`$VISUAL`→vi via `tea.ExecProcess`), `o`, `?`, quit
 `q`/`esc`/`ctrl+c`, filter-esc; collapse by key; cursor preserved; `m.undo`.**
 `requires_restart`.
@@ -125,6 +132,9 @@ Defaults; **no dead keys.** `home_scan_depth=-1`, `project_search_depth=3`,
 `project_scan_depth=3`, `cache_ttl=9h`, `project_roots`, `icons`, `undo_depth=50`,
 `quarantine`, `prune`, `extra_source`. **Removed** `watch`, `preview`,
 `toggle_strategy`, `walks_up`. XDG honored; `xdg`. `~`.
+Relative `quarantine` paths are config-file-dir-relative and made absolute;
+journal `StorePath`s are absolute; legacy relative entries are resolved safely
+when the copy can be found and reported by `doctor` when not.
 **State:** `journal.json`, `journal.lock`, `journal.v1.bak`, `disabled/`,
 `scan.json` (cache), state/config/cache XDG dirs.
 

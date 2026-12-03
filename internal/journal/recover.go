@@ -2,6 +2,7 @@ package journal
 
 import (
 	"os"
+	"path/filepath"
 
 	"skillmanager/internal/fsx"
 )
@@ -41,10 +42,22 @@ func (s *Store) Recover(fsys fsx.FS) ([]RecoveryNote, error) {
 
 // RecoverWith is Recover with an explicit verification depth.
 func (s *Store) RecoverWith(fsys fsx.FS, mode VerifyMode) ([]RecoveryNote, error) {
+	return s.RecoverMatchingWith(fsys, mode, nil)
+}
+
+// RecoverMatchingWith is RecoverWith with deep verification limited to entries
+// for which match returns true. Cheap reconciliation still runs for every entry,
+// and pending/restoring entries are always checked deeply. This avoids hashing
+// an entire quarantine to report on one skill.
+func (s *Store) RecoverMatchingWith(fsys fsx.FS, mode VerifyMode, match func(Entry) bool) ([]RecoveryNote, error) {
 	var notes []RecoveryNote
 	err := s.WithLock(func(tx *Tx) error {
 		for _, e := range tx.Entries() {
-			note, changed, newState, drop := reconcile(fsys, e, mode)
+			entryMode := mode
+			if match != nil && mode == VerifyDeep && !match(e) {
+				entryMode = VerifyCheap
+			}
+			note, changed, newState, drop := reconcile(fsys, e, entryMode)
 			if !changed {
 				continue
 			}
@@ -93,6 +106,11 @@ func reconcile(fsys fsx.FS, e Entry, mode VerifyMode) (note RecoveryNote, change
 			note.Action, note.Detail = "marked-damaged", "move completed but quarantined copy does not match fingerprint"
 			return note, true, StateDamaged, false
 		default: // origin && store, or neither
+			if !origin && !store && !filepath.IsAbs(e.StorePath) {
+				// A relative legacy path cannot be assessed from every cwd;
+				// don't mark damaged solely for that reason.
+				return note, false, "", false
+			}
 			note.Action, note.Detail = "marked-damaged", damagedDetail(origin, store, "pending")
 			return note, true, StateDamaged, false
 		}
@@ -106,6 +124,9 @@ func reconcile(fsys fsx.FS, e Entry, mode VerifyMode) (note RecoveryNote, change
 			note.Action, note.Detail = "marked-disabled", "restore never happened; still quarantined"
 			return note, true, StateDisabled, false
 		default:
+			if !origin && !store && !filepath.IsAbs(e.StorePath) {
+				return note, false, "", false
+			}
 			note.Action, note.Detail = "marked-damaged", damagedDetail(origin, store, "restoring")
 			return note, true, StateDamaged, false
 		}
@@ -120,6 +141,11 @@ func reconcile(fsys fsx.FS, e Entry, mode VerifyMode) (note RecoveryNote, change
 			note.Action, note.Detail = "dropped", "already restored outside the tool; dropping stale entry"
 			return note, true, "", true
 		case !origin && !store:
+			if !filepath.IsAbs(e.StorePath) {
+				// Relative legacy path: cannot assess; ResolveLegacyStorePaths
+				// should rewrite it when the copy can be found.
+				return note, false, "", false
+			}
 			note.Action, note.Detail = "marked-damaged", "neither origin nor quarantined copy exists"
 			return note, true, StateDamaged, false
 		case origin && store:

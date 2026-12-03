@@ -310,7 +310,7 @@ func (m *Model) skillsSubtitle() string {
 		if sub != "" {
 			sub += " · "
 		}
-		sub += m.ic.Get("filter") + " " + f
+		sub += m.ic.Get("filter") + " " + sanitize.Line(f)
 		if m.filtering {
 			sub += "▏"
 		}
@@ -323,7 +323,7 @@ func (m *Model) previewSubtitle() string {
 	if !ok {
 		return ""
 	}
-	return sk.Name
+	return sanitize.Line(sk.Name)
 }
 
 func (m *Model) skillsBody(w, h int) string {

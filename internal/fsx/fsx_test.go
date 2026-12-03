@@ -58,3 +58,32 @@ func TestWriteFileAtomicSyncsDir(t *testing.T) {
 		t.Fatalf("content %q", data)
 	}
 }
+
+func TestHashTreeDoesNotSilentlySkipDeepFiles(t *testing.T) {
+	root := t.TempDir()
+	dir := root
+	for i := 0; i < 40; i++ {
+		dir = filepath.Join(dir, "d")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := filepath.Join(dir, "payload")
+	if err := os.WriteFile(payload, []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := HashTree(New(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(payload, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := HashTree(New(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatalf("HashTree ignored a content change deeper than 32 levels")
+	}
+}

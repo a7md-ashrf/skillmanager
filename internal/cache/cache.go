@@ -95,22 +95,31 @@ func Clear() error {
 	return nil
 }
 
+// PathSig returns a cheap mtime+size signature for one path. Missing paths are
+// encoded distinctly so adding a directory changes the value.
+func PathSig(p string) string { return sigPath(p) }
+
 // SourceSig fingerprints the known source roots cheaply (stat, not read):
-// path + mtime + size for each source and its SKILL.md. A hand-added or removed
-// skill in a known source changes a directory mtime; an in-place SKILL.md edit
-// changes its mtime. Sorted + hashed for a stable value.
+// path + mtime + size for each source, its parent, and its SKILL.md. A
+// hand-added or removed skill in a known source changes a directory mtime; an
+// in-place SKILL.md edit changes its mtime. A new sibling source under a known
+// parent also invalidates. Sorted + hashed for a stable value.
 func SourceSig(srcs []catalog.Source) string {
 	var parts []string
 	for _, s := range srcs {
 		parts = append(parts, sigPath(s.Path))
+		parts = append(parts, sigPath(filepath.Dir(s.Path)))
 		parts = append(parts, sigPath(filepath.Join(s.Path, "SKILL.md")))
 		for _, sk := range s.Skills {
 			parts = append(parts, sigPath(sk.Entry))
+			parts = append(parts, sigPath(filepath.Dir(sk.Entry)))
 			if sk.IsFile {
 				parts = append(parts, sigPath(sk.Dir))
 			} else {
 				parts = append(parts, sigPath(sk.Dir))
+				parts = append(parts, sigPath(filepath.Dir(sk.Dir)))
 				parts = append(parts, sigPath(sk.ItemPath()))
+				parts = append(parts, sigPath(filepath.Dir(sk.ItemPath())))
 			}
 		}
 	}

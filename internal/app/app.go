@@ -5,6 +5,8 @@ package app
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -56,6 +58,9 @@ func load(cfg config.Config, fresh bool) (*App, error) {
 	// Crash reconciliation before presenting anything: unambiguous states are
 	// auto-repaired, ambiguous ones are marked damaged, nothing is deleted.
 	var recoverWarnings []string
+	if err := jr.ResolveLegacyStorePaths(f, cfg.QuarantineRoot()); err != nil {
+		recoverWarnings = append(recoverWarnings, "journal recovery: could not normalize quarantine paths: "+err.Error())
+	}
 	if notes, err := jr.Recover(f); err == nil {
 		for _, n := range notes {
 			recoverWarnings = append(recoverWarnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
@@ -101,6 +106,9 @@ func (a *App) Reload() error {
 	a.Cat.Warnings = mergeWarnings(warnings, a.Cat.Warnings)
 	a.Warnings = a.Cat.Warnings
 	// Recover first, then fingerprint post-recovery, then Finalize + save.
+	if err := a.Journal.ResolveLegacyStorePaths(a.FS, a.Cfg.QuarantineRoot()); err != nil {
+		a.Cat.Warnings = append(a.Cat.Warnings, "journal recovery: could not normalize quarantine paths: "+err.Error())
+	}
 	if notes, err := a.Journal.Recover(a.FS); err == nil {
 		for _, n := range notes {
 			a.Cat.Warnings = append(a.Cat.Warnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
@@ -124,6 +132,42 @@ func fingerprint(cfg config.Config, ps *discover.ProviderSet) string {
 	}
 	fmt.Fprintf(&b, "xdg=%s|%s|%s\n", xdg.ConfigDir(), xdg.StateDir(), xdg.CacheDir())
 	fmt.Fprintf(&b, "quarantine=%s\n", cfg.QuarantineRoot())
+	// Discovery directory mtimes catch new sibling sources not in SourceSig.
+	var roots []string
+	addRoot := func(p string) {
+		if p == "" {
+			return
+		}
+		p = xdg.Expand(p)
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		roots = append(roots, filepath.Clean(p))
+	}
+	for _, root := range cfg.ResolvedProjectRoots() {
+		addRoot(root)
+	}
+	for _, es := range cfg.ExtraSources {
+		addRoot(es.Path)
+		addRoot(filepath.Dir(es.Path))
+	}
+	for _, p := range ps.List() {
+		for _, root := range p.UserPaths {
+			addRoot(root)
+		}
+		for _, root := range p.AdminPaths {
+			addRoot(root)
+		}
+	}
+	sort.Strings(roots)
+	last := ""
+	for _, root := range roots {
+		if root == last {
+			continue
+		}
+		last = root
+		fmt.Fprintf(&b, "root=%s\n", cache.PathSig(root))
+	}
 	fmt.Fprintf(&b, "depths=%d/%d/%d\n", cfg.HomeScanDepth, cfg.ProjectScanDepth, cfg.ProjectSearchDepth)
 	fmt.Fprintf(&b, "roots=%s\nprune=%s\n", strings.Join(cfg.ProjectRoots, ","), strings.Join(cfg.Prune, ","))
 	for _, es := range cfg.ExtraSources {

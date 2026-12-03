@@ -189,8 +189,8 @@ func (m *Model) rebuild() {
 		key := "project:" + p.Root
 		m.tree = append(m.tree, node{
 			kind:    nodeProject,
-			label:   p.Name,
-			detail:  detail,
+			label:   sanitize.Line(p.Name),
+			detail:  sanitize.Line(detail),
 			icon:    m.ic.Get(p.Icon),
 			key:     key,
 			project: p.Root,
@@ -387,8 +387,16 @@ func (m *Model) applyToggle(sk skill.Skill, entry journal.Entry, disabled bool) 
 	m.rebuild()
 }
 
+func (m *Model) swapApp(a *app.App) {
+	if a == nil {
+		return
+	}
+	m.app = a
+	m.ic = a.Icons
+}
+
 func (m *Model) setStatus(text string, ok bool) {
-	m.status = text
+	m.status = sanitize.Line(text)
 	m.statusOK = ok
 }
 

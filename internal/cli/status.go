@@ -48,21 +48,42 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	}
 	name := fs.Arg(0)
 
+	scope, scopeErr := parseScope(*scopeFlag)
+	if scopeErr != nil {
+		if *jsonOut {
+			emitJSON(stdout, StatusReport{Skill: name, State: "not-found", AffectsAgents: []string{}, Fresh: true, Detail: scopeErr.Error()})
+		} else {
+			fmt.Fprintln(stderr, "skillmanager:", safeErr(scopeErr))
+		}
+		return 2
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager: config:", err)
+		fmt.Fprintln(stderr, "skillmanager: config:", safeErr(err))
 	}
 	// status is fresh by default; it never silently reports a stale cache.
 	st, err := load(cfg, true)
 	if err != nil {
-		fmt.Fprintln(stderr, "skillmanager:", err)
+		fmt.Fprintln(stderr, "skillmanager:", safeErr(err))
 		return 1
 	}
 
-	// status is fresh + deep-verified; reconcile + verify quarantine integrity.
-	_, _ = st.jrn.RecoverWith(fsx.New(), journal.VerifyDeep)
+	// status is fresh + deep-verified; reconcile cheaply for all entries, then
+	// deep-verify only entries that match this skill (pending/restoring always).
+	_, _ = st.jrn.RecoverMatchingWith(fsx.New(), journal.VerifyDeep, func(e journal.Entry) bool {
+		if !strings.EqualFold(e.SkillName, name) {
+			return false
+		}
+		if scope != "" && e.Scope != scope {
+			return false
+		}
+		if *providerFlag != "" && !strings.EqualFold(e.Provider, *providerFlag) {
+			return false
+		}
+		return true
+	})
 
-	scope := parseScope(*scopeFlag)
 	var agentFilter func(catalog.Source) bool = func(catalog.Source) bool { return true }
 	if *agentFlag != "" {
 		agentFilter = func(src catalog.Source) bool { return catalog.AgentMatches(src, *agentFlag) }
@@ -120,7 +141,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut {
 			emitJSON(stdout, rep)
 		} else {
-			fmt.Fprintf(stderr, "skillmanager: no skill named %q\n", name)
+			fmt.Fprintf(stderr, "skillmanager: no skill named %q\n", safe(name))
 		}
 		return 1
 	}
@@ -134,26 +155,26 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	for _, r := range reports {
-		fmt.Fprintf(stdout, "%s %s\n", r.Skill, r.State)
-		fmt.Fprintf(stdout, "  scope     %s\n", r.Scope)
-		fmt.Fprintf(stdout, "  provider  %s\n", r.Provider)
+		fmt.Fprintf(stdout, "%s %s\n", safe(r.Skill), r.State)
+		fmt.Fprintf(stdout, "  scope     %s\n", safe(r.Scope))
+		fmt.Fprintf(stdout, "  provider  %s\n", safe(r.Provider))
 		if r.Source != "" {
-			fmt.Fprintf(stdout, "  source    %s\n", r.Source)
+			fmt.Fprintf(stdout, "  source    %s\n", safe(r.Source))
 		}
 		if r.ItemPath != "" {
-			fmt.Fprintf(stdout, "  location  %s\n", r.ItemPath)
+			fmt.Fprintf(stdout, "  location  %s\n", safe(r.ItemPath))
 		}
 		if r.StorePath != "" {
-			fmt.Fprintf(stdout, "  store     %s\n", r.StorePath)
+			fmt.Fprintf(stdout, "  store     %s\n", safe(r.StorePath))
 		}
 		if len(r.AffectsAgents) > 0 {
-			fmt.Fprintf(stdout, "  read by   %s\n", strings.Join(r.AffectsAgents, ", "))
+			fmt.Fprintf(stdout, "  read by   %s\n", safeJoin(r.AffectsAgents))
 		}
 		if r.Shared {
 			fmt.Fprintln(stdout, "  shared    disabling affects every reader")
 		}
 		if r.Detail != "" {
-			fmt.Fprintf(stdout, "  note      %s\n", r.Detail)
+			fmt.Fprintf(stdout, "  note      %s\n", safe(r.Detail))
 		}
 	}
 	return 0
