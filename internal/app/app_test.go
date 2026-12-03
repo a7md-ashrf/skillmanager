@@ -133,10 +133,6 @@ func TestFingerprintCoversEveryScanInput(t *testing.T) {
 	check("provider name", base, p)
 
 	p = provider
-	p.WalksUp = true
-	check("provider walks_up", base, p)
-
-	p = provider
 	p.AdminPaths = []string{"/etc/p/skills"}
 	check("provider admin path", base, p)
 

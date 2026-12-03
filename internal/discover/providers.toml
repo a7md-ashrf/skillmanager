@@ -11,7 +11,6 @@ icon = "claude"
 homepage = "https://code.claude.com/docs/en/skills"
 user_paths = ["~/.claude/skills"]
 project_paths = [".claude/skills"]
-walks_up = false
 
 [[provider]]
 id = "agents"
@@ -20,7 +19,6 @@ icon = "agents"
 homepage = "https://agentskills.io"
 user_paths = ["~/.agents/skills"]
 project_paths = [".agents/skills"]
-walks_up = true
 
 [[provider]]
 id = "opencode"
@@ -29,7 +27,6 @@ icon = "opencode"
 homepage = "https://opencode.ai/docs/skills"
 user_paths = ["~/.config/opencode/skills"]
 project_paths = [".opencode/skills"]
-walks_up = true
 compat = ["agents", "claude-code"]
 
 [[provider]]
@@ -40,7 +37,6 @@ homepage = "https://developers.openai.com/codex/skills"
 user_paths = ["~/.agents/skills", "~/.codex/skills"]
 project_paths = [".agents/skills", ".codex/skills"]
 admin_paths = ["/etc/codex/skills"]
-walks_up = true
 
 [[provider]]
 id = "cursor"
@@ -49,7 +45,7 @@ icon = "cursor"
 homepage = "https://cursor.com/docs/skills"
 user_paths = ["~/.cursor/skills"]
 project_paths = [".cursor/skills"]
-walks_up = true
+managed_paths = ["~/.cursor/skills-cursor"]
 compat = ["agents", "claude-code", "codex"]
 
 [[provider]]
@@ -68,7 +64,6 @@ icon = "gemini"
 homepage = "https://github.com/google-gemini/gemini-cli"
 user_paths = ["~/.gemini/skills"]
 project_paths = [".gemini/skills"]
-walks_up = true
 compat = ["agents"]
 
 [[provider]]

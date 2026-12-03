@@ -35,14 +35,8 @@ type Config struct {
 	ProjectRoots []string `toml:"project_roots"`
 	// Icons is one of auto, nerd, ascii, none.
 	Icons string `toml:"icons"`
-	// ToggleStrategy is "move" (quarantine). Reserved for future strategies.
-	ToggleStrategy string `toml:"toggle_strategy"`
 	// Quarantine overrides where disabled skills are stored.
 	Quarantine string `toml:"quarantine"`
-	// Watch enables live rescans in the TUI.
-	Watch bool `toml:"watch"`
-	// Preview renders SKILL.md in the TUI.
-	Preview bool `toml:"preview"`
 	// UndoDepth is how many toggles the TUI remembers for "u".
 	UndoDepth int `toml:"undo_depth"`
 	// Prune lists directory names never descended into.
@@ -74,11 +68,8 @@ func Default() Config {
 		ProjectRoots: []string{
 			"~/code", "~/dev", "~/projects", "~/Projects", "~/src", "~/work",
 		},
-		Icons:          "auto",
-		ToggleStrategy: "move",
-		Watch:          true,
-		Preview:        true,
-		UndoDepth:      50,
+		Icons:     "auto",
+		UndoDepth: 50,
 		Prune: []string{
 			"node_modules", ".git", "Library", "AppData", ".cache", ".npm",
 			".cargo", "target", "dist", "build", ".next", ".turbo", ".venv",

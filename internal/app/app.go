@@ -68,6 +68,14 @@ func load(cfg config.Config, fresh bool) (*App, error) {
 	}
 	a.Journal = jr
 	a.Toggler = toggle.New(f, jr, cfg.QuarantineRoot())
+	// Crash reconciliation before presenting anything: unambiguous states are
+	// auto-repaired, ambiguous ones are marked damaged, nothing is deleted.
+	if notes, err := jr.Recover(f); err == nil && len(notes) > 0 {
+		for _, n := range notes {
+			a.Cat.Warnings = append(a.Cat.Warnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
+		}
+		a.Warnings = a.Cat.Warnings
+	}
 	a.Cat.Finalize(jr.All())
 	// Save only a finalized catalog: its stats and disabled rows are part of
 	// the snapshot the next run expects.
@@ -88,6 +96,12 @@ func (a *App) Reload() error {
 	a.Cat.Cached = false
 	a.Cat.Warnings = mergeWarnings(warnings, a.Cat.Warnings)
 	a.Warnings = a.Cat.Warnings
+	if notes, err := a.Journal.Recover(a.FS); err == nil {
+		for _, n := range notes {
+			a.Cat.Warnings = append(a.Cat.Warnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
+		}
+		a.Warnings = a.Cat.Warnings
+	}
 	a.Cat.Finalize(a.Journal.All())
 	_ = cache.Save(fingerprint(a.Cfg, providers), a.Cat)
 	return nil
@@ -111,7 +125,7 @@ func fingerprint(cfg config.Config, ps *discover.ProviderSet) string {
 		fmt.Fprintf(&b, "extra=%s|%s|%s\n", es.Provider, es.Scope, es.Path)
 	}
 	for _, p := range ps.List() {
-		fmt.Fprintf(&b, "p=%s|%s|%s|%s|%s|%s|%s|%t|%s\n",
+		fmt.Fprintf(&b, "p=%s|%s|%s|%s|%s|%s|%s|%s|%s\n",
 			p.ID,
 			p.Name,
 			p.Icon,
@@ -119,7 +133,7 @@ func fingerprint(cfg config.Config, ps *discover.ProviderSet) string {
 			strings.Join(p.UserPaths, ","),
 			strings.Join(p.ProjectPaths, ","),
 			strings.Join(p.AdminPaths, ","),
-			p.WalksUp,
+			strings.Join(p.ManagedPaths, ","),
 			strings.Join(p.Compat, ","),
 		)
 	}

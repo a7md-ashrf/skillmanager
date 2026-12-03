@@ -3,6 +3,7 @@ package toggle
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"skillmanager/internal/fsx"
@@ -199,10 +200,195 @@ func TestStorePathIsReadableAndUnique(t *testing.T) {
 	if filepath.Dir(a) != filepath.Dir(b) {
 		t.Fatalf("skills from one source should share a quarantine dir: %s vs %s", a, b)
 	}
-	if filepath.Base(a) != "git-release" || filepath.Base(b) != "review" {
+	// Leaves are readable but unique: <safe-name>-<short hash of item path>.
+	if !strings.HasPrefix(filepath.Base(a), "git-release-") || !strings.HasPrefix(filepath.Base(b), "review-") {
 		t.Fatalf("unexpected leaf names: %s %s", a, b)
+	}
+	if filepath.Base(a) == filepath.Base(b) {
+		t.Fatalf("distinct skills share a quarantine leaf: %s", filepath.Base(a))
 	}
 	if len(tg.storePath(dirSkill(dir, source))) == 0 {
 		t.Fatal("empty store path")
+	}
+}
+
+func TestDisablePersistsFingerprint(t *testing.T) {
+	tg, source, dir := setup(t)
+	before, _ := fsx.HashTree(tg.FS, dir)
+	entry, err := tg.Disable(dirSkill(dir, source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Fingerprint == "" {
+		t.Fatal("fingerprint not recorded")
+	}
+	if entry.Fingerprint != before {
+		t.Fatalf("fingerprint %s != pre-move %s", entry.Fingerprint, before)
+	}
+	// persisted in journal
+	got, err := tg.Store.Get(entry.ID)
+	if err != nil || got.Fingerprint != before {
+		t.Fatalf("fingerprint not persisted: %+v %v", got, err)
+	}
+	if entry.State != "disabled" {
+		t.Fatalf("state=%q", entry.State)
+	}
+}
+
+func TestEnableRejectsCorruptQuarantine(t *testing.T) {
+	tg, source, dir := setup(t)
+	entry, err := tg.Disable(dirSkill(dir, source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt one byte in the quarantine.
+	if err := os.WriteFile(filepath.Join(entry.StorePath, "SKILL.md"), []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = tg.Enable(entry)
+	if err == nil {
+		t.Fatal("expected refusal of corrupt quarantine")
+	}
+	// Both copies kept; origin not restored.
+	if !fsx.Exists(tg.FS, entry.StorePath) {
+		t.Fatal("quarantined copy lost on refusal")
+	}
+	if fsx.Exists(tg.FS, dir) {
+		t.Fatal("origin restored from corrupt quarantine")
+	}
+	if _, jerr := tg.Store.Get(entry.ID); jerr != nil {
+		t.Fatal("journal entry dropped on damaged refusal")
+	}
+}
+
+func TestFingerprintIncludesPermissionBits(t *testing.T) {
+	tg, source, dir := setup(t)
+	a, _ := fsx.HashTree(tg.FS, dir)
+	if err := os.Chmod(filepath.Join(dir, "SKILL.md"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := fsx.HashTree(tg.FS, dir)
+	if a == b {
+		t.Fatal("changing only file mode did not change fingerprint")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := fsx.HashTree(tg.FS, dir)
+	if b == c {
+		t.Fatal("changing only directory mode did not change fingerprint")
+	}
+	_ = source
+}
+
+func TestSameNamedSkillsInOneSourceDistinctPaths(t *testing.T) {
+	tg, source, _ := setup(t)
+	// Two different directories, same frontmatter name, same source.
+	d1 := filepath.Join(source, "one")
+	d2 := filepath.Join(source, "two")
+	for _, d := range []string{d1, d2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("---\nname: dup\n---\nx"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk := func(dir string) (string, error) {
+		sk := dirSkill(dir, source)
+		sk.Name = "dup"
+		e, err := tg.Disable(sk)
+		return e.StorePath, err
+	}
+	p1, err := mk(d1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := mk(d2)
+	if err != nil {
+		t.Fatalf("second same-named disable failed: %v", err)
+	}
+	if p1 == p2 {
+		t.Fatalf("same-named skills share quarantine path %s", p1)
+	}
+	if len(tg.Store.All()) != 2 {
+		t.Fatalf("journal entries=%d", len(tg.Store.All()))
+	}
+}
+
+func TestSymlinkedDirectorySkillRoundTrip(t *testing.T) {
+	tg, source, _ := setup(t)
+	// A real skill in a dotfiles location, symlinked into the source.
+	target := filepath.Join(filepath.Dir(source), "dotfiles", "gamma")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "SKILL.md"), []byte("---\nname: gamma\n---\n# g\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(source, "gamma")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unsupported: " + err.Error())
+	}
+	sk := skill.Skill{Name: "gamma", Dir: link, Entry: filepath.Join(link, "SKILL.md"), SourceKey: skill.SourceKey(skill.ScopeUser, source), Provider: "claude-code", Scope: skill.ScopeUser, Enabled: true}
+	entry, err := tg.Disable(sk)
+	if err != nil {
+		t.Fatalf("disable symlinked dir: %v", err)
+	}
+	if entry.Kind != "dir" {
+		t.Fatalf("symlinked dir kind=%q want dir", entry.Kind)
+	}
+	if !entry.Symlink {
+		t.Fatal("symlink flag not recorded")
+	}
+	if fsx.Exists(tg.FS, link) {
+		t.Fatal("link not removed after disable")
+	}
+	// The dotfiles target is untouched.
+	if !fsx.Exists(tg.FS, filepath.Join(target, "SKILL.md")) {
+		t.Fatal("symlink target was moved!")
+	}
+	if err := tg.Enable(entry); err != nil {
+		t.Fatalf("enable symlinked dir: %v", err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link not restored as symlink: %v", err)
+	}
+	tgt, _ := os.Readlink(link)
+	if tgt != target {
+		t.Fatalf("link target changed: %q", tgt)
+	}
+}
+
+func TestSymlinkedFileSkillRoundTrip(t *testing.T) {
+	tg, source, _ := setup(t)
+	target := filepath.Join(filepath.Dir(source), "dotfiles", "note.md")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("# note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(source, "note.md")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	sk := skill.Skill{Name: "note", Dir: source, Entry: link, SourceKey: skill.SourceKey(skill.ScopeUser, source), Provider: "claude-code", Scope: skill.ScopeUser, Enabled: true, IsFile: true}
+	entry, err := tg.Disable(sk)
+	if err != nil {
+		t.Fatalf("disable symlinked file: %v", err)
+	}
+	if entry.Kind != "file" {
+		t.Fatalf("kind=%q want file", entry.Kind)
+	}
+	if !fsx.Exists(tg.FS, target) {
+		t.Fatal("target moved")
+	}
+	if err := tg.Enable(entry); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("not restored as symlink")
 	}
 }

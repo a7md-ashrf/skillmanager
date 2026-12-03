@@ -136,6 +136,20 @@ func (s *Scanner) Scan() catalog.Catalog {
 		if src.Err != "" {
 			s.warnings = append(s.warnings, src.Display+": "+src.Err)
 		}
+		// A symlinked skill claims its target too, so the unclaimed walk does
+		// not rediscover the same physical skill a second time.
+		for _, sk := range src.Skills {
+			if !sk.Symlink {
+				continue
+			}
+			if tfi, err := s.Fs.Stat(sk.ItemPath()); err == nil {
+				if tgt, err := filepath.EvalSymlinks(sk.ItemPath()); err == nil {
+					claimed.add(filepath.Clean(tgt), tfi)
+				} else {
+					claimed.add(filepath.Clean(sk.ItemPath()), tfi)
+				}
+			}
+		}
 		cat.Sources = append(cat.Sources, src)
 	}
 
@@ -313,10 +327,11 @@ func (s *Scanner) projectInfo(root string) catalog.Project {
 }
 
 // unclaimed walks the whole user scope for skill roots that no provider claims,
-// so a stray skills/ folder is visible instead of silently ignored. Only
-// directories named skills/skill are roots: a folder that merely happens to
-// contain a SKILL.md belongs to some other root (for example Cursor's managed
-// ~/.cursor/skills-cursor/create-rule), so it is not a source of its own.
+// so a stray skills/ folder is visible instead of silently ignored. Two shapes
+// are roots: a directory named skills/skill (scanned as a grouping root), and
+// any directory containing its own SKILL.md, which becomes a one-skill source
+// wherever it lives. Agent-managed subtrees (providers' managed_paths) and
+// provider-claimed sources are never exposed as user-managed rows.
 func (s *Scanner) unclaimed(claimed *claims, projectRoots []string) []catalog.Source {
 	// Anything the program owns itself must never come back as a new user
 	// skill: the quarantine holds disabled skills, and project roots belong to
@@ -349,6 +364,7 @@ func (s *Scanner) unclaimed(claimed *claims, projectRoots []string) []catalog.So
 
 	limit := s.Cfg.HomeScanDepth
 	var out []catalog.Source
+	var visited []os.FileInfo // inodes already walked: symlink loops cannot hang
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
 		if limit >= 0 && depth > limit {
@@ -359,9 +375,6 @@ func (s *Scanner) unclaimed(claimed *claims, projectRoots []string) []catalog.So
 			return
 		}
 		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
 			name := e.Name()
 			if s.Cfg.IsPruned(name) {
 				continue
@@ -370,24 +383,52 @@ func (s *Scanner) unclaimed(claimed *claims, projectRoots []string) []catalog.So
 			if skip(child) {
 				continue
 			}
+			if s.Providers != nil && s.Providers.IsManagedPath(child) {
+				continue
+			}
 			fi, err := s.Fs.Lstat(child)
-			if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			if err != nil {
 				continue
 			}
-			if sameAsAny(fi, stop) || claimed.ownsFile(fi) {
+			// A symlink to a directory is walked once (inode dedup) and can
+			// itself be a skills root or a standalone skill; symlinked
+			// grouping trees are not descended blindly. Broken links are
+			// skipped.
+			symlink := fi.Mode()&os.ModeSymlink != 0
+			target, terr := s.Fs.Stat(child)
+			if symlink && terr != nil {
+				s.warnings = append(s.warnings, child+": broken symlink skipped")
 				continue
 			}
+			isDir := fi.IsDir() || (symlink && terr == nil && target.IsDir())
+			if !isDir {
+				continue
+			}
+			if sameAsAny(fi, stop) || sameAsAny(target, stop) || claimed.ownsFile(fi) || claimed.ownsFile(target) {
+				continue
+			}
+			if sameAsAny(fi, visited) || sameAsAny(target, visited) {
+				continue
+			}
+			visited = append(visited, fi, target)
 			if lower := strings.ToLower(name); lower == "skills" || lower == "skill" {
 				if src, ok := s.unclaimedSource(child); ok {
-					claimed.add(child, fi)
+					claimed.add(child, target)
 					out = append(out, src)
 				}
 				continue
 			}
-			// Never descend into a skill folder: it belongs to a root we do not
-			// manage, and its scripts/assets are not places to look for more
-			// skill roots.
+			// A standalone skill folder anywhere under home is a one-skill
+			// source; do not descend into it (its scripts are not skills).
 			if fsx.Exists(s.Fs, filepath.Join(child, "SKILL.md")) {
+				if src, ok := s.standaloneSource(child); ok {
+					claimed.add(child, target)
+					out = append(out, src)
+				}
+				continue
+			}
+			if symlink {
+				// Do not blindly descend through symlinked grouping trees.
 				continue
 			}
 			walk(child, depth+1)
@@ -404,6 +445,18 @@ func (s *Scanner) unclaimedSource(path string) (catalog.Source, bool) {
 	if len(src.Skills) == 0 {
 		return catalog.Source{}, false
 	}
+	return src, true
+}
+
+// standaloneSource builds a one-skill source for a directory containing its
+// own SKILL.md, anywhere under home.
+func (s *Scanner) standaloneSource(path string) (catalog.Source, bool) {
+	entry := filepath.Join(path, "SKILL.md")
+	if !fsx.Exists(s.Fs, entry) {
+		return catalog.Source{}, false
+	}
+	src := s.newUnclaimedSource(path)
+	src.Skills = []skill.Skill{s.buildSkill(entry, path, false, src)}
 	return src, true
 }
 
@@ -431,7 +484,11 @@ func (s *Scanner) scanDir(src catalog.Source) ([]skill.Skill, string) {
 	var out []skill.Skill
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || strings.HasPrefix(name, ".") {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		path := filepath.Join(src.Path, name)
+		if s.entryIsDir(path, e) {
 			continue
 		}
 		if !strings.EqualFold(filepath.Ext(name), ".md") {
@@ -442,14 +499,33 @@ func (s *Scanner) scanDir(src catalog.Source) ([]skill.Skill, string) {
 		if strings.EqualFold(name, "SKILL.md") {
 			continue
 		}
-		entry := filepath.Join(src.Path, name)
-		out = append(out, s.buildSkill(entry, src.Path, true, src))
+		// A broken symlink is not a working skill.
+		if e.Type()&os.ModeSymlink != 0 {
+			if _, err := s.Fs.Stat(path); err != nil {
+				s.warnings = append(s.warnings, path+": broken symlink skipped")
+				continue
+			}
+		}
+		out = append(out, s.buildSkill(path, src.Path, true, src))
 	}
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		sub := filepath.Join(src.Path, e.Name())
+		if !s.entryIsDir(sub, e) {
+			continue
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			// A symlinked directory-form skill: manage the link, not its
+			// target. Do not descend through symlinked grouping directories.
+			if fsx.Exists(s.Fs, filepath.Join(sub, "SKILL.md")) {
+				out = append(out, s.buildSkill(filepath.Join(sub, "SKILL.md"), sub, false, src))
+			} else {
+				s.warnings = append(s.warnings, sub+": broken symlink skipped")
+			}
+			continue
+		}
 		if fsx.Exists(s.Fs, filepath.Join(sub, "SKILL.md")) {
 			out = append(out, s.buildSkill(filepath.Join(sub, "SKILL.md"), sub, false, src))
 			continue
@@ -457,6 +533,20 @@ func (s *Scanner) scanDir(src catalog.Source) ([]skill.Skill, string) {
 		s.collectGrouped(sub, 3, src, &out)
 	}
 	return out, ""
+}
+
+// entryIsDir reports whether e is a directory, resolving symlinks. A broken
+// symlink is not a directory.
+func (s *Scanner) entryIsDir(path string, e os.DirEntry) bool {
+	if e.IsDir() {
+		return true
+	}
+	if e.Type()&os.ModeSymlink != 0 {
+		if fi, err := s.Fs.Stat(path); err == nil {
+			return fi.IsDir()
+		}
+	}
+	return false
 }
 
 // collectGrouped finds SKILL.md files in grouping directories such as
@@ -500,6 +590,10 @@ func (s *Scanner) buildSkill(entryPath, dir string, isFile bool, src catalog.Sou
 	sk.Name = fallback
 
 	item := sk.ItemPath()
+	// Record a symlinked item: the toggle manages the link, never its target.
+	if lfi, err := s.Fs.Lstat(item); err == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		sk.Symlink = true
+	}
 	if fi, err := s.Fs.Stat(item); err == nil {
 		sk.ModTime = fi.ModTime()
 	}

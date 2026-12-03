@@ -6,11 +6,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"skillmanager/internal/catalog"
 	"skillmanager/internal/journal"
+	"skillmanager/internal/sanitize"
 	"skillmanager/internal/skill"
 )
 
@@ -18,6 +21,7 @@ type toggleMsg struct {
 	skill    skill.Skill
 	entry    journal.Entry
 	disabled bool
+	agents   []string // affected agents for the status pill
 	err      error
 }
 
@@ -46,17 +50,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.disabled {
-			m.undo = append(m.undo, undoOp{skill: msg.skill, entry: msg.entry, wasDisable: true})
+			m.undo = m.pushUndo(undoOp{skill: msg.skill, entry: msg.entry, wasDisable: true})
 			m.applyToggle(msg.skill, msg.entry, true)
-			m.setStatus(fmt.Sprintf("disabled %s — restart the agent session to apply", msg.skill.Name), true)
+			m.setStatus(toggleStatus("disabled", msg.skill.Name, msg.agents), true)
 			return m, nil
 		}
 		reenable := msg.skill
 		reenable.Enabled = true
 		reenable.Disabled = nil
-		m.undo = append(m.undo, undoOp{skill: reenable, entry: msg.entry, wasDisable: false})
+		m.undo = m.pushUndo(undoOp{skill: reenable, entry: msg.entry, wasDisable: false})
 		m.applyToggle(msg.skill, msg.entry, false)
-		m.setStatus(fmt.Sprintf("enabled %s", msg.skill.Name), true)
+		m.setStatus(toggleStatus("enabled", msg.skill.Name, msg.agents), true)
 		return m, nil
 
 	case undoMsg:
@@ -261,10 +265,17 @@ func (m *Model) toggleSelected() (tea.Model, tea.Cmd) {
 func (m *Model) toggleCmd(sk skill.Skill) tea.Cmd {
 	tog := m.app.Toggler
 	jr := m.app.Journal
+	// Reload the journal and re-derive state before mutating: another process
+	// may have changed it since the last render.
+	m.app.Cat.Finalize(jr.All())
+	var agents []string
+	if src, ok := m.app.Cat.SourceByKey(sk.SourceKey); ok {
+		agents = catalog.Readers(src)
+	}
 	return func() tea.Msg {
 		if sk.Enabled {
 			entry, err := tog.Disable(sk)
-			return toggleMsg{skill: sk, entry: entry, disabled: true, err: err}
+			return toggleMsg{skill: sk, entry: entry, disabled: true, agents: agents, err: err}
 		}
 		if sk.Disabled == nil {
 			return toggleMsg{skill: sk, err: fmt.Errorf("%s has no journal entry", sk.Name)}
@@ -274,10 +285,33 @@ func (m *Model) toggleCmd(sk skill.Skill) tea.Cmd {
 			return toggleMsg{skill: sk, err: err}
 		}
 		if err := tog.Enable(entry); err != nil {
-			return toggleMsg{skill: sk, entry: entry, err: err}
+			return toggleMsg{skill: sk, entry: entry, agents: agents, err: err}
 		}
-		return toggleMsg{skill: sk, entry: entry, disabled: false}
+		return toggleMsg{skill: sk, entry: entry, disabled: false, agents: agents}
 	}
+}
+
+func (m *Model) pushUndo(op undoOp) []undoOp {
+	m.undo = append(m.undo, op)
+	depth := m.app.Cfg.UndoDepth
+	if depth <= 0 {
+		depth = 50
+	}
+	if len(m.undo) > depth {
+		m.undo = m.undo[len(m.undo)-depth:]
+	}
+	return m.undo
+}
+
+func toggleStatus(verb, name string, agents []string) string {
+	base := verb + " " + sanitize.Line(name)
+	if len(agents) > 0 {
+		base += " — affects " + sanitize.Line(strings.Join(agents, ", "))
+	}
+	if verb == "disabled" {
+		return base + " · restart the agent session to apply"
+	}
+	return base
 }
 
 // disableAllInView switches off every enabled skill currently listed. Enabling
@@ -313,6 +347,7 @@ func (m *Model) undoLast() (tea.Model, tea.Cmd) {
 	op := m.undo[len(m.undo)-1]
 	m.undo = m.undo[:len(m.undo)-1]
 	tog := m.app.Toggler
+	m.app.Cat.Finalize(m.app.Journal.All()) // reload before undo
 	return m, func() tea.Msg {
 		if op.wasDisable {
 			return undoMsg{err: tog.Enable(op.entry)}

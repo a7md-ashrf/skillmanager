@@ -5,16 +5,12 @@ package fsx
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
 // FS is the subset of the filesystem skillmanager needs.
@@ -51,11 +47,12 @@ func (OS) Rename(a, b string) error                { return os.Rename(a, b) }
 func (OS) RemoveAll(p string) error                { return os.RemoveAll(p) }
 func (OS) Readlink(p string) (string, error)       { return os.Readlink(p) }
 func (OS) Symlink(oldname, newname string) error   { return os.Symlink(oldname, newname) }
+func (OS) Chmod(p string, mode os.FileMode) error  { return os.Chmod(p, mode) }
 
 // Writable reports whether the current process has write access to p.
 // Unlike checking mode bits, this reflects the effective uid/gid and ACLs,
 // and works for directories (not just owner-write permission).
-func (OS) Writable(p string) bool { return unix.Access(p, unix.W_OK) == nil }
+func (OS) Writable(p string) bool { return writable(p) }
 
 // WriteFileAtomic writes data atomically through the FS seam.
 func (OS) WriteFileAtomic(p string, data []byte, mode os.FileMode) error {
@@ -109,7 +106,20 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	tmpName = ""
+	// fsync the containing directory so the rename itself survives power loss.
+	syncDir(dir)
 	return nil
+}
+
+// syncDir best-effort fsyncs a directory. It is a no-op where the platform
+// cannot open directories for syncing.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 // TreeSize counts files and bytes below root without following symlinks.
@@ -165,7 +175,9 @@ func HashTree(f FS, root string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%s\x00%s\x00", rel, fi.Mode().Type().String())
+		// Hash mode type AND permission bits: a 0644 -> 0777 change must move
+		// the fingerprint, and it must match after a copy.
+		fmt.Fprintf(h, "%s\x00%s\x00%o\x00", rel, fi.Mode().Type().String(), fi.Mode().Perm())
 		switch {
 		case fi.Mode()&os.ModeSymlink != 0:
 			target, err := f.Readlink(abs)
@@ -196,6 +208,10 @@ func listTree(f FS, root string) ([]string, error) {
 		return []string{"."}, nil
 	}
 	var out []string
+	if !fi.IsDir() { // already returned above; safety
+		return []string{"."}, nil
+	}
+	out = append(out, ".") // the root itself, so its permissions are hashed
 	var walk func(dir, prefix string, depth int) error
 	walk = func(dir, prefix string, depth int) error {
 		if depth > 32 {
@@ -248,7 +264,9 @@ func CopyTree(f FS, src, dst string) error {
 		// Write through the FS seam, not the real OS, so CopyTree is testable.
 		return f.WriteFileAtomic(dst, data, fi.Mode().Perm())
 	}
-	if err := f.MkdirAll(dst, fi.Mode().Perm()); err != nil {
+	// Create the directory writable, populate it, then apply its real mode
+	// afterwards (a read-only mode must not block child creation).
+	if err := f.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
 	entries, err := f.ReadDir(src)
@@ -260,7 +278,23 @@ func CopyTree(f FS, src, dst string) error {
 			return err
 		}
 	}
+	// Apply the directory's own mode after children are copied: MkdirAll is
+	// filtered by umask, and children may have tightened it. A read-only
+	// source directory must round-trip as read-only.
+	if err := chmod(f, dst, fi.Mode().Perm()); err != nil {
+		return err
+	}
 	return nil
+}
+
+// chmod applies mode to p through the FS seam when supported.
+func chmod(f FS, p string, mode os.FileMode) error {
+	if c, ok := f.(interface {
+		Chmod(string, os.FileMode) error
+	}); ok {
+		return c.Chmod(p, mode)
+	}
+	return os.Chmod(p, mode)
 }
 
 // Move relocates src to dst, preferring an atomic rename and falling back to a
@@ -307,10 +341,9 @@ func Move(f FS, src, dst string) (string, error) {
 	return "copy", nil
 }
 
-// isCrossDevice reports whether err is an EXDEV (different filesystem) error.
-func isCrossDevice(err error) bool {
-	return errors.Is(err, syscall.EXDEV)
-}
+// isCrossDevice reports whether err is a cross-device (different filesystem)
+// rename error. The exact errno differs per platform.
+func isCrossDevice(err error) bool { return crossDevice(err) }
 
 // SafeSegment turns an arbitrary path fragment into a single path segment.
 func SafeSegment(s string) string {

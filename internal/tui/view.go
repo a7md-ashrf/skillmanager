@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 
+	"skillmanager/internal/sanitize"
 	"skillmanager/internal/skill"
 )
 
@@ -366,10 +367,10 @@ func (m *Model) skillLine(sk skill.Skill, selected bool, nameW, w int) string {
 	}
 	segs = append(segs,
 		stateStyle.Render(" "+m.ic.Status(sk.Enabled))+" ",
-		textStyle.Render(fit(sk.Name, nameW))+"  ",
+		textStyle.Render(fit(sanitize.Line(sk.Name), nameW))+"  ",
 	)
 
-	desc := sk.Description
+	desc := sanitize.Line(sk.Description)
 	if !sk.Enabled {
 		desc = "disabled — " + desc
 	}

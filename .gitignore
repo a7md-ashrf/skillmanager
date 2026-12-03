@@ -3,6 +3,9 @@
 /skillmanager.exe
 .skillmanager/
 docs
+/docs/
 .freebuff
 
 .opencode
+
+TASKS.md

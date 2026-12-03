@@ -107,6 +107,17 @@ func (c Catalog) Agents() []string {
 // computes stats. It is the last step of every scan.
 func (c *Catalog) Finalize(entries []journal.Entry) {
 	c.Disabled = entries
+	// Drop any previously-attached disabled rows (cached snapshots, repeated
+	// Finalize); scanner-produced rows are always enabled. We re-attach below.
+	for i := range c.Sources {
+		kept := c.Sources[i].Skills[:0]
+		for _, sk := range c.Sources[i].Skills {
+			if sk.Enabled {
+				kept = append(kept, sk)
+			}
+		}
+		c.Sources[i].Skills = kept
+	}
 	for _, e := range entries {
 		key := e.SourceKey
 		idx := -1
@@ -118,8 +129,9 @@ func (c *Catalog) Finalize(entries []journal.Entry) {
 		}
 		if idx < 0 {
 			// The whole source directory is gone; keep the entry visible so it
-			// can still be restored.
-			path := filepath.Dir(filepath.Dir(e.OriginPath))
+			// can still be restored. Reconstruct the real source path from the
+			// journal (SourcePath / SourceKey), not by guessing Dir(Dir(...)).
+			path := e.SourcePathOf()
 			c.Sources = append(c.Sources, Source{
 				Key:          key,
 				Provider:     e.Provider,
@@ -140,8 +152,11 @@ func (c *Catalog) Finalize(entries []journal.Entry) {
 		if i := indexOfItem(src.Skills, e.OriginPath); i >= 0 {
 			sk := &src.Skills[i]
 			sk.Enabled = false
-			sk.Disabled = &skill.Disabled{EntryID: e.ID, StorePath: e.StorePath, DisabledAt: e.DisabledAt}
+			sk.Disabled = &skill.Disabled{EntryID: e.ID, StorePath: e.StorePath, DisabledAt: e.DisabledAt, State: e.EffectiveState()}
 			sk.Files, sk.Bytes = e.Files, e.Bytes
+			if e.Description != "" {
+				sk.Description = e.Description
+			}
 			continue
 		}
 		src.Skills = append(src.Skills, SkillFromEntry(e))
@@ -196,29 +211,39 @@ func (c *Catalog) recount() {
 	c.Stats.Agents = c.Agents()
 }
 
-// SkillFromEntry rebuilds the disabled skill row for a journal entry.
+// SkillFromEntry rebuilds the disabled skill row for a journal entry. A
+// file-form skill points at its real .md file; a directory-form skill at its
+// SKILL.md. Description and modtime are preserved from the journal.
 func SkillFromEntry(e journal.Entry) skill.Skill {
 	isFile := e.Kind == "file"
 	dir := e.OriginPath
-	if !isFile {
-		dir = e.OriginPath
+	entry := filepath.Join(e.OriginPath, "SKILL.md")
+	if isFile {
+		// A file-form skill's origin IS the Markdown file; its dir is the
+		// parent, and there is no synthesized SKILL.md inside it.
+		dir = filepath.Dir(e.OriginPath)
+		entry = e.OriginPath
 	}
 	return skill.Skill{
-		Name:      e.SkillName,
-		Dir:       dir,
-		Entry:     filepath.Join(e.OriginPath, "SKILL.md"),
-		SourceKey: e.SourceKey,
-		Provider:  e.Provider,
-		Scope:     e.Scope,
-		Project:   e.Project,
-		Enabled:   false,
-		IsFile:    isFile,
-		Files:     e.Files,
-		Bytes:     e.Bytes,
+		Name:        e.SkillName,
+		Description: e.Description,
+		Dir:         dir,
+		Entry:       entry,
+		SourceKey:   e.SourceKey,
+		Provider:    e.Provider,
+		Scope:       e.Scope,
+		Project:     e.Project,
+		Enabled:     false,
+		IsFile:      isFile,
+		ModTime:     e.ModTime,
+		Files:       e.Files,
+		Bytes:       e.Bytes,
+		Symlink:     e.Symlink,
 		Disabled: &skill.Disabled{
 			EntryID:    e.ID,
 			StorePath:  e.StorePath,
 			DisabledAt: e.DisabledAt,
+			State:      e.EffectiveState(),
 		},
 	}
 }
@@ -247,7 +272,7 @@ func (c Catalog) Filter(scope skill.Scope, provider, agent string, onlyDisabled 
 		if provider != "" && s.Provider != provider {
 			continue
 		}
-		if agent != "" && !containsFold(s.Agents, agent) {
+		if agent != "" && !AgentMatches(s, agent) {
 			continue
 		}
 		var kept []skill.Skill
@@ -277,13 +302,4 @@ func (c Catalog) Filter(scope skill.Scope, provider, agent string, onlyDisabled 
 	// Recount, or `list --off` would report the unfiltered totals.
 	out.recount()
 	return out
-}
-
-func containsFold(list []string, want string) bool {
-	for _, v := range list {
-		if strings.EqualFold(v, want) {
-			return true
-		}
-	}
-	return false
 }

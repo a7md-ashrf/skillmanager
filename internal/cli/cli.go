@@ -16,8 +16,10 @@ import (
 	"skillmanager/internal/cache"
 	"skillmanager/internal/catalog"
 	"skillmanager/internal/config"
+	"skillmanager/internal/fsx"
 	"skillmanager/internal/icons"
 	"skillmanager/internal/journal"
+	"skillmanager/internal/sanitize"
 	"skillmanager/internal/skill"
 	"skillmanager/internal/xdg"
 )
@@ -33,8 +35,9 @@ Usage:
   skillmanager off <name>          disable a skill (moves it to quarantine)
   skillmanager on <name>           re-enable a skill
   skillmanager restore --all       restore everything from quarantine
+  skillmanager status <name>       enabled/disabled/pending/damaged + readers
   skillmanager scan                refresh and summarise discovery
-  skillmanager doctor              diagnose paths, agents and permissions
+  skillmanager doctor              diagnose paths, agents, permissions, journal
   skillmanager glyphs              print the icon table (font check)
   skillmanager version
 
@@ -46,6 +49,11 @@ List flags:
   --off               only disabled skills
   --icons auto|nerd|ascii|none
   --refresh           ignore the scan cache
+
+Off/on flags:
+  --scope, --provider <id>, --agent <id>, --all-readers, --all, --dry-run, --json
+  --agent filters to sources that agent reads; a shared source is refused
+  unless --all-readers; --provider selects which source to act on.
 
 Scan flags:
   --json              stats as JSON
@@ -67,6 +75,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return cmdOn(args[1:], stdout, stderr)
 		case "restore":
 			return cmdRestore(args[1:], stdout, stderr)
+		case "status":
+			return cmdStatus(args[1:], stdout, stderr)
 		case "scan":
 			return cmdScan(args[1:], stdout, stderr)
 		case "doctor":
@@ -167,8 +177,8 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 				mark,
 				ic.Status(sk.Enabled),
 				sk.Scope.Label(),
-				src.ProviderName,
-				sk.Name,
+				sanitize.Line(src.ProviderName),
+				sanitize.Line(sk.Name),
 				truncate(sk.Description, 44),
 				strings.Join(src.Agents, ", "),
 			)
@@ -223,7 +233,9 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	refresh := fs.Bool("refresh", false, "ignore the scan cache")
-	if err := fs.Parse(args); err != nil {
+	fix := fs.Bool("fix", false, "apply only safe, explicitly listed journal repairs")
+	jsonOut := fs.Bool("json", false, "machine-readable output")
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load()
@@ -237,13 +249,72 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 	ic := st.icons
 
+	// Journal reconciliation report; `--fix` re-runs only safe repairs.
+	var recoverNotes []journal.RecoveryNote
+	if *fix {
+		notes, err := st.jrn.Recover(fsx.New())
+		if err != nil {
+			fmt.Fprintln(stderr, "skillmanager: recovery:", err)
+		} else {
+			recoverNotes = notes
+		}
+	}
+
+	journalState := map[string]int{}
+	for _, e := range st.jrn.All() {
+		journalState[e.EffectiveState()]++
+	}
+	damaged := st.jrn.Damaged()
+
+	if *jsonOut {
+		emitJSON(stdout, map[string]any{
+			"home": st.cat.Home, "config": displayConfigPath(cfg),
+			"journal_path": st.jrn.Path(), "journal_version": st.jrn.FileVersion(),
+			"journal_lock": st.jrn.LockPath(), "journal_entries": len(st.jrn.All()),
+			"journal_states": journalState, "damaged": damaged,
+			"quarantine": cfg.QuarantineRoot(), "cache": cache.Path(),
+			"cache_state": cacheState(st.cat), "agents": st.cat.Stats.Agents,
+			"projects": st.cat.Stats.Projects, "warnings": st.cat.Warnings,
+			"recovery": recoverNotes, "fix": *fix,
+		})
+		return 0
+	}
+
 	fmt.Fprintf(stdout, "home        %s\n", st.cat.Home)
 	fmt.Fprintf(stdout, "config      %s\n", displayConfigPath(cfg))
-	fmt.Fprintf(stdout, "journal     %s (%d entries)\n", cfg.JournalPath(), len(st.cat.Disabled))
+	fmt.Fprintf(stdout, "journal     %s (%d entries, version %d)\n", cfg.JournalPath(), len(st.jrn.All()), st.jrn.FileVersion())
+	fmt.Fprintf(stdout, "lock        %s\n", st.jrn.LockPath())
 	fmt.Fprintf(stdout, "quarantine  %s\n", cfg.QuarantineRoot())
 	fmt.Fprintf(stdout, "cache       %s (%s)\n", cache.Path(), cacheState(st.cat))
 	fmt.Fprintf(stdout, "agents      %s\n", strings.Join(st.cat.Stats.Agents, ", "))
-	fmt.Fprintf(stdout, "projects    %d\n\n", st.cat.Stats.Projects)
+	fmt.Fprintf(stdout, "projects    %d\n", st.cat.Stats.Projects)
+	if len(journalState) > 0 {
+		var parts []string
+		for _, st := range []string{journal.StatePending, journal.StateDisabled, journal.StateRestoring, journal.StateDamaged} {
+			if n := journalState[st]; n > 0 {
+				parts = append(parts, fmt.Sprintf("%s=%d", st, n))
+			}
+		}
+		fmt.Fprintf(stdout, "states      %s\n", strings.Join(parts, " "))
+	}
+	fmt.Fprintln(stdout)
+
+	if len(damaged) > 0 {
+		fmt.Fprintln(stdout, "damaged journal entries")
+		for _, e := range damaged {
+			fmt.Fprintf(stdout, "  %s %s\n    origin %s\n    store  %s\n", ic.Get("warn"), e.SkillName, e.OriginPath, e.StorePath)
+		}
+		fmt.Fprintln(stdout, "  ambiguous states are never auto-repaired; `skillmanager doctor --fix` applies only safe repairs")
+	}
+	if len(recoverNotes) > 0 {
+		fmt.Fprintln(stdout, "recovery actions")
+		for _, n := range recoverNotes {
+			fmt.Fprintf(stdout, "  %s: %s %s\n", n.Skill, n.Action, n.Detail)
+		}
+	}
+	if len(damaged) > 0 || len(recoverNotes) > 0 {
+		fmt.Fprintln(stdout)
+	}
 
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "\tSOURCE\tSCOPE\tPROVIDER\tSKILLS\tREAD BY")
@@ -353,7 +424,7 @@ func printWarnings(w io.Writer, warnings []string) {
 	}
 	fmt.Fprintln(w, "\nwarnings")
 	for _, warn := range warnings {
-		fmt.Fprintln(w, "  - "+warn)
+		fmt.Fprintln(w, "  - "+sanitize.Line(warn))
 	}
 }
 
@@ -386,7 +457,7 @@ func ageShort(t time.Time) string {
 }
 
 func truncate(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = sanitize.Line(s)
 	r := []rune(s)
 	if len(r) <= n {
 		return s

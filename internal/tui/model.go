@@ -13,6 +13,7 @@ import (
 	"skillmanager/internal/catalog"
 	"skillmanager/internal/icons"
 	"skillmanager/internal/journal"
+	"skillmanager/internal/sanitize"
 	"skillmanager/internal/skill"
 )
 
@@ -112,11 +113,16 @@ func sourceNode(ic icons.Set, s catalog.Source) node {
 	label := s.ProviderName
 	if s.Unclaimed {
 		label = "unclaimed"
+	} else {
+		label = sanitize.Line(label)
+	}
+	if catalog.Shared(s) {
+		label += " ·shared" // disabling affects every agent reading this source
 	}
 	return node{
 		kind:      nodeSource,
 		label:     label,
-		detail:    s.Display,
+		detail:    sanitize.Line(s.Display),
 		icon:      ic.Get(s.Icon),
 		key:       "source:" + s.Key,
 		scope:     s.Scope,
@@ -332,9 +338,9 @@ func (m *Model) refreshPreview() {
 		body = string(data)
 	}
 	var b strings.Builder
-	b.WriteString("# " + sk.Name + "\n\n")
+	b.WriteString("# " + sanitize.Line(sk.Name) + "\n\n")
 	if fm.Description != "" {
-		b.WriteString("> " + fm.Description + "\n\n")
+		b.WriteString("> " + sanitize.Line(fm.Description) + "\n\n")
 	}
 	// Plain Markdown only: glamour renders the whole document, so a styled
 	// string here would be escaped and printed literally.
@@ -354,7 +360,9 @@ func (m *Model) refreshPreview() {
 		meta = append(meta, fmt.Sprintf("%d %s", sk.Files, unit))
 	}
 	b.WriteString("_" + strings.Join(meta, " · ") + "_\n\n---\n\n")
-	b.WriteString(body)
+	// Sanitize once in a shared helper: a shared skill cannot emit raw ESC
+	// bytes or control sequences through the preview.
+	b.WriteString(sanitize.Text(body))
 	m.preview = b.String()
 }
 
@@ -369,7 +377,7 @@ func (m *Model) applyToggle(sk skill.Skill, entry journal.Entry, disabled bool) 
 			}
 			cur.Enabled = !disabled
 			if disabled {
-				cur.Disabled = &skill.Disabled{EntryID: entry.ID, StorePath: entry.StorePath, DisabledAt: entry.DisabledAt}
+				cur.Disabled = &skill.Disabled{EntryID: entry.ID, StorePath: entry.StorePath, DisabledAt: entry.DisabledAt, State: entry.EffectiveState()}
 			} else {
 				cur.Disabled = nil
 			}

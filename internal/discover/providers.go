@@ -28,7 +28,9 @@ type Provider struct {
 	UserPaths    []string `toml:"user_paths"`
 	ProjectPaths []string `toml:"project_paths"`
 	AdminPaths   []string `toml:"admin_paths"`
-	WalksUp      bool     `toml:"walks_up"`
+	// ManagedPaths are agent-managed subtrees that must never surface as
+	// user-managed sources, even though they contain SKILL.md files.
+	ManagedPaths []string `toml:"managed_paths"`
 	Compat       []string `toml:"compat"`
 }
 
@@ -44,6 +46,7 @@ type ProviderSet struct {
 	userAgents    map[string][]string
 	projectAgents map[string][]string
 	adminAgents   map[string][]string
+	managed       []string
 }
 
 // LoadProviders parses the embedded provider list, then merges an optional
@@ -123,6 +126,11 @@ func NewProviderSet(list []Provider, warnings ...string) *ProviderSet {
 		for _, path := range effective.AdminPaths {
 			ps.adminAgents[cleanAbs(path)] = addAgent(ps.adminAgents[cleanAbs(path)], p.ID)
 		}
+		for _, path := range p.ManagedPaths {
+			if c := cleanAbs(path); c != "" {
+				ps.managed = append(ps.managed, c)
+			}
+		}
 	}
 	return ps
 }
@@ -137,6 +145,7 @@ func (ps *ProviderSet) effective(p Provider) Provider {
 		out.UserPaths = appendUnique(out.UserPaths, other.UserPaths...)
 		out.ProjectPaths = appendUnique(out.ProjectPaths, other.ProjectPaths...)
 		out.AdminPaths = appendUnique(out.AdminPaths, other.AdminPaths...)
+		out.ManagedPaths = appendUnique(out.ManagedPaths, other.ManagedPaths...)
 	}
 	return out
 }
@@ -158,6 +167,18 @@ func (ps *ProviderSet) UserPathAgents(path string) []string {
 // ProjectPathAgents reports which agents read a project-relative directory.
 func (ps *ProviderSet) ProjectPathAgents(rel string) []string {
 	return append([]string(nil), ps.projectAgents[cleanRel(rel)]...)
+}
+
+// IsManagedPath reports whether path is an agent-managed subtree (or inside
+// one) that must not surface as a user-managed source.
+func (ps *ProviderSet) IsManagedPath(path string) bool {
+	path = cleanAbs(path)
+	for _, m := range ps.managed {
+		if path == m || strings.HasPrefix(path, m+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // AdminPathAgents reports which agents read an absolute admin directory.

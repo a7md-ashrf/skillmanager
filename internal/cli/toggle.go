@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"strings"
 	"text/tabwriter"
 
+	"skillmanager/internal/catalog"
 	"skillmanager/internal/config"
 	"skillmanager/internal/fsx"
 	"skillmanager/internal/journal"
@@ -43,17 +45,45 @@ func suggest(cat []skill.Skill, name string) []string {
 	return out
 }
 
+// MutationResult is one entry in a JSON mutation response.
+type MutationResult struct {
+	Skill            string   `json:"skill"`
+	Scope            string   `json:"scope"`
+	Provider         string   `json:"provider"`
+	Source           string   `json:"source"`
+	State            string   `json:"state"`
+	Origin           string   `json:"origin"`
+	StorePath        string   `json:"store_path,omitempty"`
+	AffectsAgents    []string `json:"affects_agents"`
+	RequiresRestart  bool     `json:"requires_restart"`
+	Shared           bool     `json:"shared"`
+	SharedAllReaders bool     `json:"shared_all_readers,omitempty"`
+	DryRun           bool     `json:"dry_run,omitempty"`
+}
+
+// MutationReport is the stable --json contract for off/on.
+type MutationReport struct {
+	Action  string           `json:"action"`
+	DryRun  bool             `json:"dry_run"`
+	Results []MutationResult `json:"results"`
+	Errors  []string         `json:"errors"`
+}
+
 func cmdOff(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("off", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	scopeFlag := fs.String("scope", "", "user|project|admin")
-	providerFlag := fs.String("provider", "", "only this provider")
+	providerFlag := fs.String("provider", "", "only sources owned by this provider")
+	agentFlag := fs.String("agent", "", "only sources this agent reads")
+	allReaders := fs.Bool("all-readers", false, "acknowledge disabling affects every agent reading the source")
 	all := fs.Bool("all", false, "disable every match")
-	if err := fs.Parse(args); err != nil {
+	dryRun := fs.Bool("dry-run", false, "check and report, move nothing")
+	jsonOut := fs.Bool("json", false, "machine-readable result")
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(stderr, "usage: skillmanager off <skill-name> [--scope user|project|admin] [--provider id] [--all]")
+		fmt.Fprintln(stderr, "usage: skillmanager off <skill-name> [--scope user|project|admin] [--provider id] [--agent id] [--all-readers] [--all] [--dry-run] [--json]")
 		return 2
 	}
 	name := fs.Arg(0)
@@ -77,46 +107,118 @@ func cmdOff(args []string, stdout, stderr io.Writer) int {
 			enabled = append(enabled, m)
 		}
 	}
-	switch {
-	case len(matches) == 0:
-		fmt.Fprintf(stderr, "skillmanager: no skill named %q\n", name)
-		if hints := suggest(st.cat.Skills(), name); len(hints) > 0 {
-			fmt.Fprintln(stderr, "did you mean:")
-			for _, h := range hints {
-				fmt.Fprintln(stderr, "  "+h)
+
+	// Agent selection + honest shared-reader semantics (P1-5).
+	agentSel := *agentFlag
+	if agentSel != "" {
+		var filtered []skill.Skill
+		for _, m := range enabled {
+			if src, ok := st.cat.SourceByKey(m.SourceKey); ok && catalog.AgentMatches(src, agentSel) {
+				filtered = append(filtered, m)
 			}
 		}
-		return 1
-	case len(enabled) == 0:
-		fmt.Fprintf(stderr, "skillmanager: %q is already disabled\n", name)
-		return 1
-	case len(enabled) > 1 && !*all:
-		fmt.Fprintf(stderr, "skillmanager: %q matches %d places — narrow it or pass --all:\n\n", name, len(enabled))
-		w := tabwriter.NewWriter(stderr, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "  SCOPE\tPROVIDER\tPATH")
-		for _, m := range enabled {
-			fmt.Fprintf(w, "  %s\t%s\t%s\n", m.Scope.Label(), m.Provider, m.Dir)
+		enabled = filtered
+	}
+
+	report := MutationReport{Action: "disable", DryRun: *dryRun, Results: []MutationResult{}, Errors: []string{}}
+	fail := func(msg string) int {
+		report.Errors = append(report.Errors, msg)
+		if *jsonOut {
+			emitJSON(stdout, report)
+		} else {
+			fmt.Fprintln(stderr, "skillmanager:", msg)
 		}
-		w.Flush()
 		return 1
 	}
 
+	switch {
+	case len(matches) == 0:
+		hints := suggest(st.cat.Skills(), name)
+		msg := fmt.Sprintf("no skill named %q", name)
+		if len(hints) > 0 {
+			msg += "; did you mean: " + strings.Join(hints, ", ")
+		}
+		return fail(msg)
+	case len(enabled) == 0 && len(matches) > 0:
+		return fail(fmt.Sprintf("%q has no enabled match in the selected scope", name))
+	case len(enabled) > 1 && !*all:
+		var b strings.Builder
+		fmt.Fprintf(&b, "%q matches %d places — narrow it or pass --all:\n", name, len(enabled))
+		for _, m := range enabled {
+			fmt.Fprintf(&b, "  %s %s %s\n", m.Scope.Label(), m.Provider, m.Dir)
+		}
+		return fail(strings.TrimRight(b.String(), "\n"))
+	}
+
+	// Shared-directory honesty: refuse a per-agent request that cannot be
+	// honored unless explicitly acknowledged.
+	if agentSel != "" && !*allReaders {
+		for _, m := range enabled {
+			if src, ok := st.cat.SourceByKey(m.SourceKey); ok && catalog.Shared(src) {
+				readers := catalog.Readers(src)
+				return fail(fmt.Sprintf("%q in %s is read by %s; disabling affects all readers, not just %s — pass --all-readers to proceed",
+					m.Name, src.Display, strings.Join(readers, ", "), agentSel))
+			}
+		}
+	}
+
 	tg := toggle.New(fsx.New(), st.jrn, cfg.QuarantineRoot())
-	failed := 0
 	for _, m := range enabled {
-		entry, err := tg.Disable(m)
-		if err != nil {
-			fmt.Fprintf(stderr, "skillmanager: %s: %v\n", m.Name, err)
-			failed++
+		src, _ := st.cat.SourceByKey(m.SourceKey)
+		readers := catalog.Readers(src)
+		res := MutationResult{
+			Skill: m.Name, Scope: m.Scope.Label(), Provider: m.Provider,
+			Source: src.Path, Origin: m.ItemPath(), AffectsAgents: readers,
+			RequiresRestart: true, Shared: catalog.Shared(src),
+			SharedAllReaders: agentSel != "" && *allReaders && catalog.Shared(src),
+			DryRun:           *dryRun,
+		}
+		if *dryRun {
+			dst, err := tg.CheckDisable(m)
+			if err != nil {
+				report.Errors = append(report.Errors, m.Name+": "+err.Error())
+				continue
+			}
+			res.State = "would-disable"
+			res.StorePath = dst
+			report.Results = append(report.Results, res)
 			continue
 		}
-		fmt.Fprintf(stdout, "off  %-8s %-14s %s\n", m.Scope.Label(), m.Provider, m.Name)
-		fmt.Fprintf(stdout, "     moved to %s\n", entry.StorePath)
+		entry, err := tg.Disable(m)
+		if err != nil {
+			report.Errors = append(report.Errors, m.Name+": "+err.Error())
+			continue
+		}
+		res.State = "disabled"
+		res.StorePath = entry.StorePath
+		res.Origin = entry.OriginPath
+		report.Results = append(report.Results, res)
 	}
-	if failed > 0 {
+
+	if *jsonOut {
+		emitJSON(stdout, report)
+	} else {
+		for _, r := range report.Results {
+			verb := "off"
+			if r.DryRun {
+				verb = "would off"
+			}
+			fmt.Fprintf(stdout, "%s  %-8s %-14s %s\n", verb, r.Scope, r.Provider, r.Skill)
+			fmt.Fprintf(stdout, "     moved to %s\n", r.StorePath)
+			if len(r.AffectsAgents) > 0 {
+				fmt.Fprintf(stdout, "     affects %s\n", strings.Join(r.AffectsAgents, ", "))
+			}
+		}
+		for _, e := range report.Errors {
+			fmt.Fprintln(stderr, "skillmanager:", e)
+		}
+		if len(report.Results) > 0 && !*dryRun {
+			fmt.Fprintln(stdout, "\nMost agents build their skill list at startup: restart the session to apply.")
+		}
+	}
+	if len(report.Errors) > 0 {
 		return 1
 	}
-	fmt.Fprintln(stdout, "\nMost agents build their skill list at startup: restart the session to apply.")
 	return 0
 }
 
@@ -124,13 +226,17 @@ func cmdOn(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("on", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	scopeFlag := fs.String("scope", "", "user|project|admin")
-	providerFlag := fs.String("provider", "", "only this provider")
+	providerFlag := fs.String("provider", "", "only sources owned by this provider")
+	agentFlag := fs.String("agent", "", "only sources this agent reads")
+	allReaders := fs.Bool("all-readers", false, "acknowledge restoring affects every agent reading the source")
 	all := fs.Bool("all", false, "enable every match")
-	if err := fs.Parse(args); err != nil {
+	dryRun := fs.Bool("dry-run", false, "check and report, move nothing")
+	jsonOut := fs.Bool("json", false, "machine-readable result")
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(stderr, "usage: skillmanager on <skill-name> [--scope ...] [--provider ...] [--all]")
+		fmt.Fprintln(stderr, "usage: skillmanager on <skill-name> [--scope ...] [--provider ...] [--agent id] [--all-readers] [--all] [--dry-run] [--json]")
 		return 2
 	}
 	name := fs.Arg(0)
@@ -139,45 +245,111 @@ func cmdOn(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "skillmanager: config:", err)
 	}
-	// Toggling acts on real directories, so it always scans instead of trusting
-	// a cached snapshot.
 	st, err := load(cfg, true)
 	if err != nil {
 		fmt.Fprintln(stderr, "skillmanager:", err)
 		return 1
 	}
 
+	agentSel := *agentFlag
 	entries := filterEntries(st.jrn.ByName(name, parseScope(*scopeFlag)), *providerFlag)
-	if len(entries) == 0 {
-		fmt.Fprintf(stderr, "skillmanager: %q is not in quarantine\n", name)
-		return 1
-	}
-	if len(entries) > 1 && !*all {
-		fmt.Fprintf(stderr, "skillmanager: %q matches %d quarantine entries — pass --all or narrow it:\n\n", name, len(entries))
-		w := tabwriter.NewWriter(stderr, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "  SCOPE\tPROVIDER\tDISABLED\tPATH")
+	if agentSel != "" {
+		// Restoring is inherently global; an agent filter can only narrow which
+		// entries are considered, never make it per-agent.
+		var filtered []journal.Entry
 		for _, e := range entries {
-			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", e.Scope.Label(), e.Provider, e.DisabledAt.Local().Format("2006-01-02 15:04"), e.OriginPath)
+			if src, ok := st.cat.SourceByKey(e.SourceKey); ok && catalog.AgentMatches(src, agentSel) {
+				filtered = append(filtered, e)
+			}
 		}
-		w.Flush()
+		entries = filtered
+	}
+
+	report := MutationReport{Action: "enable", DryRun: *dryRun, Results: []MutationResult{}, Errors: []string{}}
+	fail := func(msg string) int {
+		report.Errors = append(report.Errors, msg)
+		if *jsonOut {
+			emitJSON(stdout, report)
+		} else {
+			fmt.Fprintln(stderr, "skillmanager:", msg)
+		}
 		return 1
 	}
 
+	if len(entries) == 0 {
+		return fail(fmt.Sprintf("%q is not in quarantine", name))
+	}
+	if len(entries) > 1 && !*all {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%q matches %d quarantine entries — pass --all or narrow it:\n", name, len(entries))
+		for _, e := range entries {
+			fmt.Fprintf(&b, "  %s %s %s %s\n", e.Scope.Label(), e.Provider, e.DisabledAt.Local().Format("2006-01-02 15:04"), e.OriginPath)
+		}
+		return fail(strings.TrimRight(b.String(), "\n"))
+	}
+	if agentSel != "" && !*allReaders {
+		return fail("restoring is global; per-agent `on` cannot be honored — pass --all-readers to proceed")
+	}
+
 	tg := toggle.New(fsx.New(), st.jrn, cfg.QuarantineRoot())
-	failed := 0
 	for _, e := range entries {
-		if err := tg.Enable(e); err != nil {
-			fmt.Fprintf(stderr, "skillmanager: %s: %v\n", e.SkillName, err)
-			failed++
+		src, _ := st.cat.SourceByKey(e.SourceKey)
+		readers := catalog.Readers(src)
+		if len(readers) == 0 && e.Provider != "" {
+			readers = []string{e.Provider}
+		}
+		shared := len(readers) > 1
+		res := MutationResult{
+			Skill: e.SkillName, Scope: e.Scope.Label(), Provider: e.Provider,
+			Source: e.SourcePathOf(), Origin: e.OriginPath, StorePath: e.StorePath,
+			AffectsAgents: readers, RequiresRestart: true, Shared: shared,
+			SharedAllReaders: shared, DryRun: *dryRun,
+		}
+		if *dryRun {
+			if err := tg.CheckEnable(e); err != nil {
+				report.Errors = append(report.Errors, e.SkillName+": "+err.Error())
+				continue
+			}
+			res.State = "would-enable"
+			report.Results = append(report.Results, res)
 			continue
 		}
-		fmt.Fprintf(stdout, "on   %-8s %-14s %s\n", e.Scope.Label(), e.Provider, e.SkillName)
-		fmt.Fprintf(stdout, "     restored to %s\n", e.OriginPath)
+		if err := tg.Enable(e); err != nil {
+			report.Errors = append(report.Errors, e.SkillName+": "+err.Error())
+			continue
+		}
+		res.State = "enabled"
+		report.Results = append(report.Results, res)
 	}
-	if failed > 0 {
+
+	if *jsonOut {
+		emitJSON(stdout, report)
+	} else {
+		for _, r := range report.Results {
+			verb := "on"
+			if r.DryRun {
+				verb = "would on"
+			}
+			fmt.Fprintf(stdout, "%s   %-8s %-14s %s\n", verb, r.Scope, r.Provider, r.Skill)
+			fmt.Fprintf(stdout, "     restored to %s\n", r.Origin)
+			if len(r.AffectsAgents) > 0 {
+				fmt.Fprintf(stdout, "     affects %s\n", strings.Join(r.AffectsAgents, ", "))
+			}
+		}
+		for _, e := range report.Errors {
+			fmt.Fprintln(stderr, "skillmanager:", e)
+		}
+	}
+	if len(report.Errors) > 0 {
 		return 1
 	}
 	return 0
+}
+
+func emitJSON(w io.Writer, v any) {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
 }
 
 func cmdRestore(args []string, stdout, stderr io.Writer) int {
@@ -185,7 +357,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	all := fs.Bool("all", false, "restore every quarantined skill")
 	list := fs.Bool("list", false, "show quarantine contents")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 
@@ -208,9 +380,9 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "SCOPE\tPROVIDER\tSKILL\tDISABLED\tORIGIN")
+		fmt.Fprintln(w, "SCOPE\tPROVIDER\tSTATE\tSKILL\tDISABLED\tORIGIN")
 		for _, e := range entries {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", e.Scope.Label(), e.Provider, e.SkillName, e.DisabledAt.Local().Format("2006-01-02 15:04"), e.OriginPath)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", e.Scope.Label(), e.Provider, e.EffectiveState(), e.SkillName, e.DisabledAt.Local().Format("2006-01-02 15:04"), e.OriginPath)
 		}
 		w.Flush()
 		return 0

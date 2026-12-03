@@ -1,6 +1,6 @@
 # skillmanager
 
-A terminal tool that finds every agent skill on your machine — Claude Code,
+A terminal tool that finds every agent skill on your machine (provider paths, unclaimed `skills/` roots, standalone `SKILL.md` folders, symlinks; agent-managed subtrees excluded) — Claude Code,
 OpenCode, Codex, Cursor, Copilot, Gemini CLI and friends — shows them in one
 tree, and switches them off and on with lazygit-style keys.
 
@@ -37,7 +37,7 @@ make install          # go install ./cmd/skillmanager
 go build -o skillmanager ./cmd/skillmanager
 ```
 
-Requires Go 1.24+. Nerd Font glyphs are the default; use `--icons ascii` or
+Requires Go 1.24+. Builds on macOS, Linux, and Windows; only macOS/Linux are exercised in CI (Windows compiles; not tested). Nerd Font glyphs are the default; use `--icons ascii` or
 `icons = "ascii"` in the config if your font lacks them (`skillmanager glyphs`
 prints the whole table so you can check). The TUI uses adaptive colours, so it
 reads well on light and dark terminals.
@@ -54,15 +54,27 @@ skillmanager list --json           # same, machine-readable
 skillmanager list --off            # only disabled skills
 skillmanager off deploy-notes      # disable by name (asks to narrow if ambiguous)
 skillmanager on deploy-notes       # restore it
+skillmanager status <name>          # enabled/disabled/pending/damaged + which agents read it
 skillmanager restore --all         # empty the quarantine
 skillmanager restore --list        # what is currently disabled
-skillmanager doctor                # sources, agents per source, projects, permissions
+skillmanager doctor                # sources, agents per source, projects, permissions, journal health
 skillmanager scan                  # full rescan and a summary (--cached: don't scan)
 skillmanager glyphs                # icon table with codepoints
 ```
 
-`off` and `on` accept `--scope user|project|admin` and `--provider <id>`, plus
-`--all` when a name matches more than one directory.
+`off` and `on` accept `--scope user|project|admin`, `--provider <id>`, `--all`
+(when a name matches more than one directory), `--dry-run`, and `--json`.
+Shared directories need honest semantics: **`--provider` selects which source to
+act on; `--agent <id>` filters to sources that agent reads.** Disabling a source
+affects *every* agent that reads it; `off`/`on` refuse a `--agent` request on a
+shared source unless `--all-readers` is passed, printing the full reader list.
+`on` is inherently global. Affected agents are shown in the result.
+
+`skillmanager status <name> [--json]` reports `enabled`/`disabled`/`pending`/
+`damaged`, where it lives, and which agents read it (fresh scan). See
+[docs/agent-usage.md](docs/agent-usage.md) for the agent contract.
+`skillmanager doctor [--json] [--fix]` reports journal path/version/lock,
+states, damaged entries, and applies only safe recovery repairs.
 
 ### Keys
 
@@ -109,7 +121,11 @@ is not a repo), and by starting from the current git repository.
 
 The rest of your home directory is searched too: any directory named `skills` or
 `skill`, and any folder holding its own `SKILL.md`, is surfaced as "unclaimed"
-however deeply it is nested. That walk is what makes the tool honest — and it is
+however deeply it is nested (unless it is inside an agent-managed subtree listed
+in a provider's `managed_paths`, e.g. Cursor's `~/.cursor/skills-cursor`, or
+already claimed by a provider). Symlinked skill directories and symlinked `.md`
+files are discovered; **the symlink is managed, never its target**; broken
+symlinks are skipped with a warning; symlink loops cannot hang the scan. That walk is what makes the tool honest — and it is
 why scans are cached for **9 hours** in `~/.cache/skillmanager/scan.json`. Press
 `r` (or pass `--refresh`) to replace the cache with a fresh walk; `scan` scans by
 default and `scan --cached` prints the cached snapshot without touching disk. The
@@ -127,6 +143,7 @@ project_scan_depth = 3                # monorepo nesting
 cache_ttl          = "9h"             # reuse a scan for this long ("0" disables)
 project_roots     = ["~/code", "~/dev", "~/projects"]
 icons             = "auto"            # auto | nerd | ascii | none
+undo_depth        = 50               # TUI undo history depth
 quarantine        = ""                # default $XDG_STATE_HOME/skillmanager/disabled
 prune             = ["node_modules", "target", "dist", ".venv"]
 
@@ -142,25 +159,37 @@ and scripts).
 
 ## How a toggle works
 
-1. The skill directory is fingerprinted (path + mode + content hash).
-2. It is moved to `$XDG_STATE_HOME/skillmanager/disabled/<scope>/<provider>/<source>/<skill>`
-   with `rename`, falling back to a verified copy across filesystems.
-3. The result is verified against the fingerprint; a mismatch rolls the move back.
-4. Only then is the move appended to `journal.json` (atomic write). If the
-   journal cannot be written, the move is rolled back.
-5. `on` reverses it and refuses to overwrite anything that reappeared; `restore --all`
-   does it for everything.
+1. The skill directory is fingerprinted (every path + mode type + permission bits
+   + content hash + symlink target).
+2. A durable `pending` journal entry is written **before** touching the
+   filesystem, under a cross-process lock (`journal.lock`).
+3. It is moved to `$XDG_STATE_HOME/skillmanager/disabled/<scope>/<provider>/<source>/<skill-name>-<hash>`
+   with `rename`, falling back to a verified copy across filesystems (modes
+   preserved).
+4. The result is verified against the fingerprint; a mismatch rolls the move back.
+5. Only then is the entry marked `disabled` (atomic write + fsync; lock held
+   throughout). If journaling fails, the move is rolled back. An interrupted
+   toggle is reconciled on next load (`pending`/`restoring`/`damaged` states);
+   ambiguous states are reported, never auto-deleted. See `skillmanager doctor`.
+6. `on` reverses it: the quarantined copy is checked against its recorded
+   fingerprint, origin must not already exist, refusing to overwrite anything
+   that reappeared; `restore --all` does it for everything.
 
-Read-only sources are refused instead of failing mid-move, and most agents build
-their skill list at startup, so skillmanager reminds you to restart the session.
+Safe for concurrent use from a TUI and a chat agent at once. Read-only sources
+are refused instead of failing mid-move, and most agents build their skill list
+at startup, so skillmanager reminds you to restart the session.
 
 ## Development
 
 ```bash
+make check    # gofmt check + vet + test + race + build (the release gate)
 make test     # go test ./...
 make vet
 make fmt
 ```
+
+CI runs test, race, vet, formatting check, and build on macOS + Linux; a
+Windows compile job builds `GOOS=windows`.
 
 Layout: `cmd/skillmanager` is a thin entrypoint; `internal/app` wires discovery,
 journal and toggler together; `internal/discover` owns the provider table and

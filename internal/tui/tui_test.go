@@ -171,6 +171,9 @@ func TestNavigationTogglesAndUndoes(t *testing.T) {
 	if !strings.Contains(m.status, "disabled beta") {
 		t.Fatalf("unexpected status: %q", m.status)
 	}
+	if !strings.Contains(m.status, "affects") {
+		t.Fatalf("status pill missing affected agents: %q", m.status)
+	}
 
 	m = key(t, m, "u")
 	if !fsx.Exists(fsx.New(), demo) {
@@ -309,4 +312,46 @@ func TestCollapseHidesChildSources(t *testing.T) {
 	if len(m.tree) != before {
 		t.Fatalf("expand did not restore children: %d -> %d", before, len(m.tree))
 	}
+}
+
+// The TUI must reload the journal before toggling: an external writer's entry
+// is not lost, and state is re-derived.
+func TestTUIStoreReloadsBeforeMutation(t *testing.T) {
+	a, home := testApp(t)
+	m := New(a)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// An external CLI toggles `beta` while the TUI is open.
+	external, err := app.LoadFresh(a.Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beta skill.Skill
+	for _, sk := range external.Cat.Skills() {
+		if sk.Name == "beta" {
+			beta = sk
+		}
+	}
+	if _, err := external.Toggler.Disable(beta); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now the TUI disables `alpha`. It must NOT clobber beta's external entry.
+	m = key(t, m, "tab")
+	// move to alpha
+	m.skillAt = 0
+	m.refreshSkills()
+	m = key(t, m, "space")
+
+	names := map[string]bool{}
+	for _, e := range a.Journal.All() {
+		names[e.SkillName] = true
+	}
+	if !names["beta"] {
+		t.Fatalf("external entry lost: %+v", a.Journal.All())
+	}
+	if !names["alpha"] {
+		t.Fatalf("tui toggle missing: %+v", a.Journal.All())
+	}
+	_ = home
 }

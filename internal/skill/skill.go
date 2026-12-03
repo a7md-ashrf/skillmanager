@@ -35,6 +35,7 @@ type Disabled struct {
 	EntryID    string    `json:"entry_id"`
 	StorePath  string    `json:"store_path"`
 	DisabledAt time.Time `json:"disabled_at"`
+	State      string    `json:"state"` // pending|disabled|restoring|damaged
 }
 
 // Skill is one discoverable agent skill: a SKILL.md inside its own directory,
@@ -53,6 +54,7 @@ type Skill struct {
 	ModTime     time.Time `json:"mod_time"`
 	Files       int       `json:"files"`
 	Bytes       int64     `json:"bytes"`
+	Symlink     bool      `json:"symlink,omitempty"` // the skill item is a symlink; the link is managed, not its target
 	Warnings    []string  `json:"warnings,omitempty"`
 	Disabled    *Disabled `json:"disabled,omitempty"`
 }
