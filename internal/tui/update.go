@@ -265,14 +265,14 @@ func (m *Model) toggleSelected() (tea.Model, tea.Cmd) {
 func (m *Model) toggleCmd(sk skill.Skill) tea.Cmd {
 	tog := m.app.Toggler
 	jr := m.app.Journal
-	// Reload the journal and re-derive state before mutating: another process
-	// may have changed it since the last render.
-	m.app.Cat.Finalize(jr.All())
-	var agents []string
-	if src, ok := m.app.Cat.SourceByKey(sk.SourceKey); ok {
-		agents = catalog.Readers(src)
-	}
+	// Reload + re-derive + mutate ALL inside the async cmd (not on the UI
+	// thread): another process may have changed the journal since last render.
 	return func() tea.Msg {
+		m.app.Cat.Finalize(jr.All()) // reload journal before mutation
+		var agents []string
+		if src, ok := m.app.Cat.SourceByKey(sk.SourceKey); ok {
+			agents = catalog.Readers(src)
+		}
 		if sk.Enabled {
 			entry, err := tog.Disable(sk)
 			return toggleMsg{skill: sk, entry: entry, disabled: true, agents: agents, err: err}

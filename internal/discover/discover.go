@@ -3,8 +3,10 @@ package discover
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"skillmanager/internal/catalog"
@@ -22,7 +24,50 @@ type Scanner struct {
 	Cfg       config.Config
 	Providers *ProviderSet
 
+	warnMu   sync.Mutex
 	warnings []string
+}
+
+func (s *Scanner) warn(msg string) {
+	s.warnMu.Lock()
+	s.warnings = append(s.warnings, msg)
+	s.warnMu.Unlock()
+}
+
+// scanParallel scans each candidate source concurrently (Phase A), preserving
+// input order in the output. Expensive per-source work (scanDir, TreeSize,
+// ReadFile, ParseFrontmatter) runs in parallel; shared state is not touched
+// here (warnings are mutex-guarded; `claimed` merging happens serially).
+func (s *Scanner) scanParallel(srcs []catalog.Source) []catalog.Source {
+	out := make([]catalog.Source, len(srcs))
+	if len(srcs) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > len(srcs) {
+		workers = len(srcs)
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i := range srcs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			src := srcs[i]
+			src.Skills, src.Err = s.scanDir(src)
+			out[i] = src
+		}(i)
+	}
+	wg.Wait()
+	return out
 }
 
 // New builds a scanner for the given configuration.
@@ -96,6 +141,7 @@ func (s *Scanner) Scan() catalog.Catalog {
 	start := time.Now()
 	cat := catalog.Catalog{Home: s.Home, ScannedAt: start}
 	claimed := newClaims()
+	var queued []catalog.Source
 
 	add := func(scope skill.Scope, providerID, path, project string, agents []string) {
 		path = filepath.Clean(path)
@@ -132,25 +178,9 @@ func (s *Scanner) Scan() catalog.Catalog {
 			Icon:         icon,
 			ReadOnly:     s.isReadOnly(path),
 		}
-		src.Skills, src.Err = s.scanDir(src)
-		if src.Err != "" {
-			s.warnings = append(s.warnings, src.Display+": "+src.Err)
-		}
-		// A symlinked skill claims its target too, so the unclaimed walk does
-		// not rediscover the same physical skill a second time.
-		for _, sk := range src.Skills {
-			if !sk.Symlink {
-				continue
-			}
-			if tfi, err := s.Fs.Stat(sk.ItemPath()); err == nil {
-				if tgt, err := filepath.EvalSymlinks(sk.ItemPath()); err == nil {
-					claimed.add(filepath.Clean(tgt), tfi)
-				} else {
-					claimed.add(filepath.Clean(sk.ItemPath()), tfi)
-				}
-			}
-		}
-		cat.Sources = append(cat.Sources, src)
+		// Queue for Phase A (parallel scan); Phase B merges serially to keep
+		// `claimed` order + output deterministic.
+		queued = append(queued, src)
 	}
 
 	for _, p := range s.Providers.List() {
@@ -180,6 +210,26 @@ func (s *Scanner) Scan() catalog.Catalog {
 				}
 			}
 		}
+	}
+
+	// Phase B (serial): merge scanned sources in deterministic order.
+	for _, src := range s.scanParallel(queued) {
+		if src.Err != "" {
+			s.warn(src.Display + ": " + src.Err)
+		}
+		for _, sk := range src.Skills {
+			if !sk.Symlink {
+				continue
+			}
+			if tfi, err := s.Fs.Stat(sk.ItemPath()); err == nil {
+				if tgt, err := filepath.EvalSymlinks(sk.ItemPath()); err == nil {
+					claimed.add(filepath.Clean(tgt), tfi)
+				} else {
+					claimed.add(filepath.Clean(sk.ItemPath()), tfi)
+				}
+			}
+		}
+		cat.Sources = append(cat.Sources, src)
 	}
 
 	if s.Cfg.HomeScanDepth != 0 {
@@ -397,7 +447,7 @@ func (s *Scanner) unclaimed(claimed *claims, projectRoots []string) []catalog.So
 			symlink := fi.Mode()&os.ModeSymlink != 0
 			target, terr := s.Fs.Stat(child)
 			if symlink && terr != nil {
-				s.warnings = append(s.warnings, child+": broken symlink skipped")
+				s.warn(child + ": broken symlink skipped")
 				continue
 			}
 			isDir := fi.IsDir() || (symlink && terr == nil && target.IsDir())
@@ -502,7 +552,7 @@ func (s *Scanner) scanDir(src catalog.Source) ([]skill.Skill, string) {
 		// A broken symlink is not a working skill.
 		if e.Type()&os.ModeSymlink != 0 {
 			if _, err := s.Fs.Stat(path); err != nil {
-				s.warnings = append(s.warnings, path+": broken symlink skipped")
+				s.warn(path + ": broken symlink skipped")
 				continue
 			}
 		}
@@ -522,7 +572,7 @@ func (s *Scanner) scanDir(src catalog.Source) ([]skill.Skill, string) {
 			if fsx.Exists(s.Fs, filepath.Join(sub, "SKILL.md")) {
 				out = append(out, s.buildSkill(filepath.Join(sub, "SKILL.md"), sub, false, src))
 			} else {
-				s.warnings = append(s.warnings, sub+": broken symlink skipped")
+				s.warn(sub + ": broken symlink skipped")
 			}
 			continue
 		}
@@ -623,11 +673,14 @@ func (s *Scanner) buildSkill(entryPath, dir string, isFile bool, src catalog.Sou
 }
 
 func (s *Scanner) isReadOnly(path string) bool {
-	fi, err := s.Fs.Stat(path)
-	if err != nil {
-		return false
+	// read-only if not actually writable OR owner-write bit clear
+	if !s.Fs.Writable(path) {
+		return true
 	}
-	return fi.Mode().Perm()&0o200 == 0
+	if fi, err := s.Fs.Stat(path); err == nil && fi.Mode().Perm()&0o200 == 0 {
+		return true
+	}
+	return false
 }
 
 func parseScope(s string) skill.Scope {

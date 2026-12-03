@@ -5,9 +5,14 @@
 package cache
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"skillmanager/internal/catalog"
@@ -17,11 +22,12 @@ import (
 
 // version is bumped whenever the cached shape changes, which invalidates every
 // older file without any migration.
-const version = 1
+const version = 2 // bumped: added source_sig invalidation
 
 type entry struct {
 	Version     int             `json:"version"`
 	Fingerprint string          `json:"fingerprint"`
+	SourceSig   string          `json:"source_sig"`
 	ScannedAt   time.Time       `json:"scanned_at"`
 	Catalog     catalog.Catalog `json:"catalog"`
 }
@@ -46,6 +52,12 @@ func Load(fp string, ttl time.Duration, now time.Time) (catalog.Catalog, bool) {
 	if e.Version != version || e.Fingerprint != fp || e.Catalog.Home == "" {
 		return catalog.Catalog{}, false
 	}
+	// Freshness without a full rescan: if the known source roots (and their
+	// SKILL.md) haven't changed (mtime+size) and no source was added/removed,
+	// the cached snapshot is still valid. In-place SKILL.md edits bump mtime.
+	if e.SourceSig != "" && e.SourceSig != SourceSig(e.Catalog.Sources) {
+		return catalog.Catalog{}, false
+	}
 	age := now.Sub(e.ScannedAt)
 	// A clock that went backwards must not keep an entry alive forever.
 	if age < 0 || age > ttl {
@@ -64,6 +76,7 @@ func Save(fp string, cat catalog.Catalog) error {
 	data, err := json.Marshal(entry{
 		Version:     version,
 		Fingerprint: fp,
+		SourceSig:   SourceSig(cat.Sources),
 		ScannedAt:   cat.ScannedAt,
 		Catalog:     cat,
 	})
@@ -80,4 +93,36 @@ func Clear() error {
 		return err
 	}
 	return nil
+}
+
+// SourceSig fingerprints the known source roots cheaply (stat, not read):
+// path + mtime + size for each source and its SKILL.md. A hand-added or removed
+// skill in a known source changes a directory mtime; an in-place SKILL.md edit
+// changes its mtime. Sorted + hashed for a stable value.
+func SourceSig(srcs []catalog.Source) string {
+	var parts []string
+	for _, s := range srcs {
+		parts = append(parts, sigPath(s.Path))
+		parts = append(parts, sigPath(filepath.Join(s.Path, "SKILL.md")))
+		for _, sk := range s.Skills {
+			parts = append(parts, sigPath(sk.Entry))
+			if sk.IsFile {
+				parts = append(parts, sigPath(sk.Dir))
+			} else {
+				parts = append(parts, sigPath(sk.Dir))
+				parts = append(parts, sigPath(sk.ItemPath()))
+			}
+		}
+	}
+	sort.Strings(parts)
+	h := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(h[:])
+}
+
+func sigPath(p string) string {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return p + "|?"
+	}
+	return fmt.Sprintf("%s|%d|%d", p, fi.ModTime().UnixNano(), fi.Size())
 }

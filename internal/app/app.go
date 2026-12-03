@@ -45,6 +45,24 @@ func load(cfg config.Config, fresh bool) (*App, error) {
 	f := fsx.New()
 	a := &App{Cfg: cfg, FS: f, Icons: icons.New(cfg.Icons)}
 
+	// Open the journal and reconcile crash state FIRST, so the scan-cache
+	// fingerprint is computed against post-recovery journal contents.
+	jr, err := journal.Open(cfg.JournalPath())
+	if err != nil {
+		return nil, err
+	}
+	a.Journal = jr
+	a.Toggler = toggle.New(f, jr, cfg.QuarantineRoot())
+	// Crash reconciliation before presenting anything: unambiguous states are
+	// auto-repaired, ambiguous ones are marked damaged, nothing is deleted.
+	var recoverWarnings []string
+	if notes, err := jr.Recover(f); err == nil {
+		for _, n := range notes {
+			recoverWarnings = append(recoverWarnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
+		}
+	}
+
+	// fingerprint AFTER recovery; cache.Load and cache.Save use the same key.
 	fp := fingerprint(cfg, providers)
 	if !fresh {
 		if cat, ok := cache.Load(fp, cfg.CacheDuration(), time.Now()); ok {
@@ -59,23 +77,9 @@ func load(cfg config.Config, fresh bool) (*App, error) {
 		a.Cat.Cached = false
 		scanned = true
 	}
-	a.Cat.Warnings = mergeWarnings(warnings, a.Cat.Warnings)
+	a.Cat.Warnings = mergeWarnings(warnings, a.Cat.Warnings, recoverWarnings)
 	a.Warnings = a.Cat.Warnings
 
-	jr, err := journal.Open(cfg.JournalPath())
-	if err != nil {
-		return nil, err
-	}
-	a.Journal = jr
-	a.Toggler = toggle.New(f, jr, cfg.QuarantineRoot())
-	// Crash reconciliation before presenting anything: unambiguous states are
-	// auto-repaired, ambiguous ones are marked damaged, nothing is deleted.
-	if notes, err := jr.Recover(f); err == nil && len(notes) > 0 {
-		for _, n := range notes {
-			a.Cat.Warnings = append(a.Cat.Warnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
-		}
-		a.Warnings = a.Cat.Warnings
-	}
 	a.Cat.Finalize(jr.All())
 	// Save only a finalized catalog: its stats and disabled rows are part of
 	// the snapshot the next run expects.
@@ -96,6 +100,7 @@ func (a *App) Reload() error {
 	a.Cat.Cached = false
 	a.Cat.Warnings = mergeWarnings(warnings, a.Cat.Warnings)
 	a.Warnings = a.Cat.Warnings
+	// Recover first, then fingerprint post-recovery, then Finalize + save.
 	if notes, err := a.Journal.Recover(a.FS); err == nil {
 		for _, n := range notes {
 			a.Cat.Warnings = append(a.Cat.Warnings, "journal recovery: "+n.Skill+": "+n.Action+" ("+n.Detail+")")
@@ -113,7 +118,7 @@ func (a *App) Reload() error {
 // which disabled rows Finalize attaches.
 func fingerprint(cfg config.Config, ps *discover.ProviderSet) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "v1\nhome=%s\n", xdg.Home())
+	fmt.Fprintf(&b, "v2\nhome=%s\n", xdg.Home())
 	if cwd, err := os.Getwd(); err == nil {
 		fmt.Fprintf(&b, "cwd=%s\n", cwd)
 	}

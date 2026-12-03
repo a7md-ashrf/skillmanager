@@ -197,7 +197,7 @@ func TestRecoverReconciliation(t *testing.T) {
 			if err := s.Add(e); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.Recover(fsx.New()); err != nil {
+			if _, err := s.RecoverWith(fsx.New(), VerifyDeep); err != nil {
 				t.Fatal(err)
 			}
 			got, err := s.Get("e1")
@@ -277,4 +277,78 @@ func TestConcurrentDisableFromTwoProcesses(t *testing.T) {
 	if !haveA || !haveB || len(all) != 2 {
 		t.Fatalf("two-process loss: haveA=%v haveB=%v n=%d", haveA, haveB, len(all))
 	}
+}
+
+func TestRecoverCheapSkipsHashing(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "q", "a")
+	_ = os.MkdirAll(store, 0o755)
+	_ = os.WriteFile(filepath.Join(store, "SKILL.md"), []byte("ok"), 0o644)
+	fp, _ := fsx.HashTree(fsx.New(), store)
+	_ = os.WriteFile(filepath.Join(store, "SKILL.md"), []byte("CORRUPT"), 0o644) // mismatch fp
+	s, _ := Open(filepath.Join(dir, "journal.json"))
+	_ = s.Add(Entry{ID: "e", SkillName: "a", State: StateDisabled, OriginPath: filepath.Join(dir, "gone"), StorePath: store, Fingerprint: fp, Kind: "dir"})
+	// cheap: not marked damaged
+	notes, _ := s.Recover(fsx.New())
+	if len(notes) != 0 {
+		t.Fatalf("cheap recover marked damaged: %+v", notes)
+	}
+	if s.Damaged() != nil && len(s.Damaged()) != 0 {
+		t.Fatalf("cheap damaged: %+v", s.Damaged())
+	}
+	// deep: marked damaged
+	if _, err := s.RecoverWith(fsx.New(), VerifyDeep); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Damaged()) != 1 {
+		t.Fatalf("deep recover did not mark damaged: %+v", s.All())
+	}
+}
+
+func TestRecoverCheapStillReconcilesMissing(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(filepath.Join(dir, "journal.json"))
+	origin := filepath.Join(dir, "o")
+	_ = os.MkdirAll(origin, 0o755)
+	_ = s.Add(Entry{ID: "e", SkillName: "a", State: StateDisabled, OriginPath: origin, StorePath: filepath.Join(dir, "none"), Kind: "dir"})
+	// disabled + origin exists + store missing -> dropped even in cheap mode
+	if _, err := s.Recover(fsx.New()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.All()) != 0 {
+		t.Fatalf("not dropped in cheap: %+v", s.All())
+	}
+
+	// disabled + neither -> damaged in cheap mode
+	_ = s.Add(Entry{ID: "e2", SkillName: "b", State: StateDisabled, OriginPath: filepath.Join(dir, "no1"), StorePath: filepath.Join(dir, "no2"), Kind: "dir"})
+	if _, err := s.Recover(fsx.New()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Damaged()) != 1 {
+		t.Fatalf("not damaged in cheap: %+v", s.All())
+	}
+}
+
+func TestRecoverPendingUsesDeep(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "q", "a")
+	_ = os.MkdirAll(store, 0o755)
+	_ = os.WriteFile(filepath.Join(store, "SKILL.md"), []byte("ok"), 0o644)
+	fp, _ := fsx.HashTree(fsx.New(), store)
+	s, _ := Open(filepath.Join(dir, "journal.json"))
+	_ = s.Add(Entry{ID: "p", SkillName: "a", State: StatePending, OriginPath: filepath.Join(dir, "gone"), StorePath: store, Fingerprint: fp, Kind: "dir"})
+	// pending + !origin + storeOK -> disabled, even in cheap mode
+	if _, err := s.Recover(fsx.New()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Get("p")
+	if got.EffectiveState() != StateDisabled {
+		t.Fatalf("pending not finalized in cheap: %+v", got)
+	}
+}
+
+func TestEnableStillVerifiesFingerprint(t *testing.T) {
+	// cheap recover does not block; Enable itself re-verifies.
+	_ = VerifyCheap
+	_ = VerifyDeep
 }

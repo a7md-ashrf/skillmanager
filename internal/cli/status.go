@@ -8,6 +8,7 @@ import (
 
 	"skillmanager/internal/catalog"
 	"skillmanager/internal/config"
+	"skillmanager/internal/fsx"
 	"skillmanager/internal/journal"
 )
 
@@ -57,6 +58,9 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "skillmanager:", err)
 		return 1
 	}
+
+	// status is fresh + deep-verified; reconcile + verify quarantine integrity.
+	_, _ = st.jrn.RecoverWith(fsx.New(), journal.VerifyDeep)
 
 	scope := parseScope(*scopeFlag)
 	var agentFilter func(catalog.Source) bool = func(catalog.Source) bool { return true }

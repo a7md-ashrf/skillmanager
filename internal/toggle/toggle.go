@@ -60,8 +60,14 @@ func (t *Toggler) CheckDisable(sk skill.Skill) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot stat %s: %w", item, err)
 	}
-	if fi.Mode().Perm()&0o200 == 0 {
+	if !sk.IsFile && fi.Mode().Perm()&0o200 == 0 {
 		return "", fmt.Errorf("%s is read-only", item)
+	}
+	if parent := filepath.Dir(item); !t.FS.Writable(parent) {
+		return "", fmt.Errorf("parent of %s is read-only", item)
+	}
+	if fsx.Exists(t.FS, t.Root) && !t.FS.Writable(t.Root) {
+		return "", fmt.Errorf("quarantine %s is read-only", t.Root)
 	}
 	wantHP, err := fsx.HashTree(t.FS, item)
 	if err != nil {
@@ -113,12 +119,24 @@ func (t *Toggler) Disable(sk skill.Skill) (journal.Entry, error) {
 	if err != nil {
 		return journal.Entry{}, fmt.Errorf("cannot stat %s: %w", item, err)
 	}
-	if fi.Mode().Perm()&0o200 == 0 {
-		return journal.Entry{}, fmt.Errorf("%s is read-only", item)
-	}
 	kind := "dir"
 	if sk.IsFile {
 		kind = "file"
+	}
+	// Read-only refusal BEFORE any move. A directory keeps an owner-write
+	// requirement; a file-form skill only needs its PARENT writable (a read-
+	// only 0o444 .md in a writable dir is movable). fsx.Writable reflects
+	// uid/gid/ACLs + platform behavior.
+	if kind == "dir" && fi.Mode().Perm()&0o200 == 0 {
+		return journal.Entry{}, fmt.Errorf("%s is read-only", item)
+	}
+	// Moving an item out requires write on its PARENT, not on the item itself;
+	// and the quarantine destination must be writable.
+	if parent := filepath.Dir(item); !t.FS.Writable(parent) {
+		return journal.Entry{}, fmt.Errorf("parent of %s is read-only", item)
+	}
+	if fsx.Exists(t.FS, t.Root) && !t.FS.Writable(t.Root) {
+		return journal.Entry{}, fmt.Errorf("quarantine %s is read-only", t.Root)
 	}
 	files, bytes, _ := fsx.TreeSize(t.FS, item)
 	wantHP, err := fsx.HashTree(t.FS, item)
@@ -180,11 +198,18 @@ func (t *Toggler) Disable(sk skill.Skill) (journal.Entry, error) {
 			rollback()
 			return fmt.Errorf("move left %s in place; aborted", item)
 		}
-		got, err := fsx.HashTree(t.FS, dst)
-		if err != nil || got != wantHP {
-			rollback()
-			return fmt.Errorf("content check failed after moving %s; rolled back", sk.Name)
+		if strategy == "copy" {
+			// Cross-device copy: fsx.Move already verified HashTree(src)==
+			// HashTree(dst) before removing source; still confirm explicitly
+			// (defense in depth) — NOT a redundant re-hash for atomic rename.
+			got, err := fsx.HashTree(t.FS, dst)
+			if err != nil || got != wantHP {
+				rollback()
+				return fmt.Errorf("content check failed after moving %s; rolled back", sk.Name)
+			}
 		}
+		// atomic rename cannot corrupt; origin-gone + intent fingerprint + a
+		// verified store (rechecked on Enable) suffice. wantHP still recorded.
 
 		// Phase 3: finalize.
 		entry.State = journal.StateDisabled
@@ -221,6 +246,12 @@ func (t *Toggler) Enable(e journal.Entry) error {
 		if !fsx.Exists(t.FS, e.StorePath) {
 			return ErrDamaged{EntryID: e.ID, Detail: "quarantined copy is missing: " + e.StorePath}
 		}
+		// Symlinked-dir integrity: we manage the link, not its target. If the
+		// symlink's target (or its SKILL.md) vanished while disabled, refuse —
+		// restoring would create a dangling link. Keep both, keep journal.
+		if !skillResolvable(t.FS, e) {
+			return ErrDamaged{EntryID: e.ID, Detail: "symlinked skill target no longer resolves; nothing restored"}
+		}
 		if fsx.Exists(t.FS, e.OriginPath) {
 			return fmt.Errorf("%s already exists; refusing to overwrite", e.OriginPath)
 		}
@@ -247,6 +278,11 @@ func (t *Toggler) Enable(e journal.Entry) error {
 			_ = tx.Put(e)
 			return err
 		}
+		if parent := filepath.Dir(e.OriginPath); !t.FS.Writable(parent) {
+			e.State = journal.StateDisabled
+			_ = tx.Put(e)
+			return fmt.Errorf("origin parent %s is read-only; refusing to restore", parent)
+		}
 		if _, err := fsx.Move(t.FS, e.StorePath, e.OriginPath); err != nil {
 			e.State = journal.StateDisabled
 			_ = tx.Put(e)
@@ -260,6 +296,28 @@ func (t *Toggler) Enable(e journal.Entry) error {
 		t.pruneEmpty(filepath.Dir(e.StorePath))
 		return nil
 	})
+}
+
+// skillResolvable checks the item in the quarantine still resolves: for a
+// symlinked-dir skill the target exists and its SKILL.md is readable; for a
+// directory-form skill SKILL.md exists. Never moves the target.
+func skillResolvable(fsys fsx.FS, e journal.Entry) bool {
+	// file-form skills are a single movable file/symlink; presence suffices.
+	if e.Kind == "file" {
+		return fsx.Exists(fsys, e.StorePath)
+	}
+	// directory-form: SKILL.md must resolve (through a symlink if it is one).
+	if !fsx.Exists(fsys, filepath.Join(e.StorePath, "SKILL.md")) {
+		// symlinked-dir: StorePath is a link; check target resolution
+		if fi, err := fsys.Lstat(e.StorePath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		if _, err := fsys.Stat(e.StorePath); err != nil {
+			return false
+		}
+		return fsx.Exists(fsys, filepath.Join(e.StorePath, "SKILL.md"))
+	}
+	return true
 }
 
 func findEntry(entries []journal.Entry, id string) (journal.Entry, bool) {

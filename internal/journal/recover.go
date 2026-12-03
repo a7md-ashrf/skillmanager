@@ -1,6 +1,8 @@
 package journal
 
 import (
+	"os"
+
 	"skillmanager/internal/fsx"
 )
 
@@ -15,14 +17,34 @@ type RecoveryNote struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
+// VerifyMode controls how deeply Recover checks the quarantined copy.
+type VerifyMode int
+
+const (
+	// VerifyCheap does cheap reconciliation: fsx.Exists only. `pending`/
+	// `restoring` crash states are always checked deeply; `disabled` entries
+	// are only reconciled on clearly-missing origin/store. Fingerprint-mismatch
+	// `damaged` is deferred to VerifyDeep. `on` re-verifies before moving.
+	VerifyCheap VerifyMode = iota
+	// VerifyDeep additionally hashes the quarantined tree and compares it to
+	// the recorded fingerprint. Used by `status`, `doctor`, `on`, recovery fix.
+	VerifyDeep
+)
+
 // Recover reconciles every journal entry against the filesystem, under the
 // lock, applying only unambiguous safe repairs and marking ambiguous states
 // damaged. It returns a note per entry that was not simply already-correct.
+// Cheap mode is the default; see VerifyMode.
 func (s *Store) Recover(fsys fsx.FS) ([]RecoveryNote, error) {
+	return s.RecoverWith(fsys, VerifyCheap)
+}
+
+// RecoverWith is Recover with an explicit verification depth.
+func (s *Store) RecoverWith(fsys fsx.FS, mode VerifyMode) ([]RecoveryNote, error) {
 	var notes []RecoveryNote
 	err := s.WithLock(func(tx *Tx) error {
 		for _, e := range tx.Entries() {
-			note, changed, newState, drop := reconcile(fsys, e)
+			note, changed, newState, drop := reconcile(fsys, e, mode)
 			if !changed {
 				continue
 			}
@@ -45,11 +67,17 @@ func (s *Store) Recover(fsys fsx.FS) ([]RecoveryNote, error) {
 
 // reconcile applies the recovery table for one entry. changed=false means the
 // entry is already in a consistent state.
-func reconcile(fsys fsx.FS, e Entry) (note RecoveryNote, changed bool, newState string, drop bool) {
+func reconcile(fsys fsx.FS, e Entry, mode VerifyMode) (note RecoveryNote, changed bool, newState string, drop bool) {
 	note = RecoveryNote{EntryID: e.ID, Skill: e.SkillName, State: e.EffectiveState()}
 	origin := fsx.Exists(fsys, e.OriginPath)
 	store := fsx.Exists(fsys, e.StorePath)
-	storeOK := store && storeMatches(fsys, e)
+	// Cheap mode: presence only for `disabled`; `pending`/`restoring` crash
+	// states are always checked deeply. Never downgrade a `pending`.
+	deep := mode == VerifyDeep || e.EffectiveState() != StateDisabled
+	storeOK := store
+	if deep {
+		storeOK = store && storeMatches(fsys, e)
+	}
 
 	switch e.EffectiveState() {
 	case StatePending:
@@ -98,6 +126,9 @@ func reconcile(fsys fsx.FS, e Entry) (note RecoveryNote, changed bool, newState 
 			note.Action, note.Detail = "marked-damaged", "origin reappeared while a quarantined copy exists; conflict"
 			return note, true, StateDamaged, false
 		case !origin && store && e.Fingerprint != "" && !storeOK:
+			if !deep {
+				return note, false, "", false // fingerprint check deferred to deep verify
+			}
 			note.Action, note.Detail = "marked-damaged", "quarantined copy no longer matches its fingerprint"
 			return note, true, StateDamaged, false
 		default:
@@ -117,10 +148,29 @@ func damagedDetail(origin, store bool, state string) string {
 }
 
 func storeMatches(fsys fsx.FS, e Entry) bool {
+	if !skillResolvable(fsys, e) {
+		return false
+	}
 	if e.Fingerprint == "" {
 		// Unverified (v1) entry: presence is the best we can check.
-		return fsx.Exists(fsys, e.StorePath)
+		return true
 	}
 	got, err := fsx.HashTree(fsys, e.StorePath)
 	return err == nil && got == e.Fingerprint
+}
+
+// skillResolvable checks a symlinked-dir / directory-form quarantined skill
+// still resolves (target + SKILL.md). The link is managed; the target is not
+// moved. A vanished target => not intact.
+func skillResolvable(fsys fsx.FS, e Entry) bool {
+	if e.Kind == "file" {
+		return fsx.Exists(fsys, e.StorePath)
+	}
+	if !fsx.Exists(fsys, e.StorePath+string(os.PathSeparator)+"SKILL.md") {
+		if _, err := fsys.Stat(e.StorePath); err != nil {
+			return false
+		}
+		return fsx.Exists(fsys, e.StorePath+string(os.PathSeparator)+"SKILL.md")
+	}
+	return true
 }

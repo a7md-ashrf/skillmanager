@@ -347,3 +347,43 @@ func TestSymlinkedSkillNotDoubleCounted(t *testing.T) {
 		t.Fatalf("gamma counted %d times", n)
 	}
 }
+
+func TestParallelScanMatchesSerial(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(home)
+	writeSkill(t, filepath.Join(home, ".claude", "skills", "alpha"), "alpha")
+	writeSkill(t, filepath.Join(home, ".claude", "skills", "beta"), "beta")
+	writeSkill(t, filepath.Join(home, "misc", "loose"), "loose")
+	writeSkill(t, filepath.Join(home, "scratch", "skills", "teams", "release"), "release")
+	writeSkill(t, filepath.Join(home, ".agents", "skills", "shared"), "shared")
+	cfg := config.Default()
+	cfg.ProjectRoots = nil
+	ps, _, _ := LoadProviders("")
+	t.Setenv("HOME", home)
+	s := New(cfg, fsx.New(), ps)
+	s.Home = home
+	cat := s.Scan()
+	var names []string
+	for _, src := range cat.Sources {
+		for _, sk := range src.Skills {
+			names = append(names, sk.Name)
+		}
+	}
+	sort.Strings(names)
+	want := "alpha,beta,loose,release,shared"
+	if joinSorted(names) != want {
+		t.Fatalf("got %q want %q", joinSorted(names), want)
+	}
+	// `shared` in ~/.agents/skills read by many agents but listed once
+	n := 0
+	for _, src := range cat.Sources {
+		for _, sk := range src.Skills {
+			if sk.Name == "shared" {
+				n++
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("shared counted %d", n)
+	}
+}

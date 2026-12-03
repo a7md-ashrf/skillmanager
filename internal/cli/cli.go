@@ -252,7 +252,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	// Journal reconciliation report; `--fix` re-runs only safe repairs.
 	var recoverNotes []journal.RecoveryNote
 	if *fix {
-		notes, err := st.jrn.Recover(fsx.New())
+		notes, err := st.jrn.RecoverWith(fsx.New(), journal.VerifyDeep)
 		if err != nil {
 			fmt.Fprintln(stderr, "skillmanager: recovery:", err)
 		} else {

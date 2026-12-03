@@ -9,6 +9,7 @@ import (
 	"skillmanager/internal/fsx"
 	"skillmanager/internal/journal"
 	"skillmanager/internal/skill"
+	"syscall"
 )
 
 func setup(t *testing.T) (*Toggler, string, string) {
@@ -390,5 +391,146 @@ func TestSymlinkedFileSkillRoundTrip(t *testing.T) {
 	}
 	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatal("not restored as symlink")
+	}
+}
+
+func TestDisableRenameStillVerifies(t *testing.T) {
+	tg, source, dir := setup(t)
+	before, _ := fsx.HashTree(tg.FS, dir)
+	entry, err := tg.Disable(dirSkill(dir, source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Strategy != "rename" {
+		t.Fatalf("strategy=%s", entry.Strategy)
+	}
+	if fsx.Exists(tg.FS, dir) {
+		t.Fatal("origin still present")
+	}
+	if got, _ := fsx.HashTree(tg.FS, entry.StorePath); got != before {
+		t.Fatal("fingerprint mismatch after rename")
+	}
+	if err := tg.Enable(entry); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := fsx.HashTree(tg.FS, dir)
+	if before != after {
+		t.Fatal("round trip not byte-identical")
+	}
+}
+
+func TestDisableCopyFallbackStillVerifies(t *testing.T) {
+	tg, source, dir := setup(t)
+	// Force cross-device by swapping in an FS whose Rename always returns EXDEV.
+	tg.FS = exdevFS{tg.FS}
+	entry, err := tg.Disable(dirSkill(dir, source))
+	if err != nil {
+		t.Fatalf("copy fallback: %v", err)
+	}
+	if entry.Strategy != "copy" {
+		t.Fatalf("strategy=%s want copy", entry.Strategy)
+	}
+	if !fsx.Exists(tg.FS, filepath.Join(entry.StorePath, "SKILL.md")) {
+		t.Fatal("not copied")
+	}
+	if fsx.Exists(tg.FS, dir) {
+		t.Fatal("source not removed after verified copy")
+	}
+}
+
+func TestCorruptAfterMoveRollsBack(t *testing.T) {
+	tg, source, dir := setup(t)
+	// cross-device copy + a corrupted copy: verification fails + rollback.
+	tg.FS = corruptCopyFS{FS: exdevFS{tg.FS}}
+	_, err := tg.Disable(dirSkill(dir, source))
+	if err == nil {
+		t.Fatal("expected content check failure + rollback")
+	}
+	if !fsx.Exists(tg.FS, dir) {
+		t.Fatal("not rolled back")
+	}
+	if len(tg.Store.All()) != 0 {
+		t.Fatal("intent not cleared on rollback")
+	}
+}
+
+type exdevFS struct{ fsx.FS }
+
+func (e exdevFS) Rename(a, b string) error { return syscall.EXDEV }
+
+type corruptCopyFS struct{ fsx.FS }
+
+func (c corruptCopyFS) WriteFileAtomic(p string, data []byte, mode os.FileMode) error {
+	if strings.HasSuffix(p, "SKILL.md") {
+		data = append(data, []byte("CORRUPTED")...)
+	}
+	return c.FS.WriteFileAtomic(p, data, mode)
+}
+
+func TestDisableRefusedWhenParentNotWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses write perms")
+	}
+	tg, source, _ := setup(t)
+	if err := os.Chmod(source, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(source, 0o755) })
+	_, err := tg.Disable(dirSkill(filepath.Join(source, "git-release"), source))
+	if err == nil {
+		t.Fatal("expected read-only parent refusal")
+	}
+}
+
+func TestFileSkillDisableWhenFileReadOnlyButParentWritable(t *testing.T) {
+	tg, source, _ := setup(t)
+	md := filepath.Join(source, "review.md")
+	if err := os.Chmod(md, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(md, 0o644)
+	entry, err := tg.Disable(fileSkill(source))
+	if err != nil {
+		t.Fatalf("0o444 file in writable dir should move: %v", err)
+	}
+	if err := tg.Enable(entry); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnableRefusesSymlinkedDirWithMissingTarget(t *testing.T) {
+	tg, source, _ := setup(t)
+	target := filepath.Join(filepath.Dir(source), "dotfiles", "gamma")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "SKILL.md"), []byte("---\nname: gamma\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(source, "gamma")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	sk := skill.Skill{Name: "gamma", Dir: link, Entry: filepath.Join(link, "SKILL.md"), SourceKey: skill.SourceKey(skill.ScopeUser, source), Provider: "claude-code", Scope: skill.ScopeUser, Enabled: true}
+	entry, err := tg.Disable(sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// delete the target while disabled
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatal(err)
+	}
+	err = tg.Enable(entry)
+	if err == nil {
+		t.Fatal("expected refusal of dangling symlink restore")
+	}
+	if !fsx.Exists(tg.FS, entry.StorePath) {
+		t.Fatal("link lost on refusal")
+	}
+	if _, jerr := tg.Store.Get(entry.ID); jerr != nil {
+		t.Fatal("journal dropped on refusal")
+	}
+	if fsx.Exists(tg.FS, link) {
+		t.Fatal("origin created from dangling link")
 	}
 }

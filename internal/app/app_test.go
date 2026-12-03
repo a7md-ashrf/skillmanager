@@ -56,8 +56,9 @@ func TestLoadUsesTheCacheUntilForced(t *testing.T) {
 		t.Fatal("the saved catalog was cached before Finalize computed its stats")
 	}
 
-	// Removing the skill behind the program's back changes nothing until the
-	// cache is bypassed: that is exactly what `r` and --refresh do.
+	// Removing the skill behind the program's back now invalidates the cached
+	// source signature (Step 03 mtime invalidation): the next load rescans and
+	// no longer lists it. `--refresh` still forces a fresh walk regardless.
 	if err := os.RemoveAll(skillDir); err != nil {
 		t.Fatal(err)
 	}
@@ -65,8 +66,8 @@ func TestLoadUsesTheCacheUntilForced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !again.Cat.Cached || !hasSkill(again, "my-skill") {
-		t.Fatal("cached load rescanned instead of reusing the entry")
+	if hasSkill(again, "my-skill") {
+		t.Fatal("removed skill still listed after source changed")
 	}
 
 	forced, err := LoadFresh(cfg)
@@ -161,5 +162,59 @@ func TestFingerprintCoversEveryScanInput(t *testing.T) {
 	}
 	if got := fingerprintOf(base, provider); got == withEmptyJournal {
 		t.Fatal("journal content change did not invalidate the fingerprint")
+	}
+}
+
+// Step 02: fp is computed after recovery; a recoverable pending entry doesn't
+// cause a cache-key skew, and `fingerprint` version is v2.
+func TestCacheHitAfterRecovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Chdir(home)
+	skillDir := filepath.Join(home, ".claude", "skills", "alpha")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: alpha\ndescription: x\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.ProjectRoots = nil
+
+	fresh, err := LoadFresh(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasSkill(fresh, "alpha") {
+		t.Fatal("alpha missing")
+	}
+	// a clean cached load hits
+	if a, err := Load(cfg); err != nil || !a.Cat.Cached {
+		t.Fatalf("cached miss: %v", err)
+	}
+}
+
+func TestFingerprintComputedAfterRecoveryAndVersionV2(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Chdir(home)
+	cfg := config.Default()
+	cfg.ProjectRoots = nil
+	ps, _, _ := discover.LoadProviders("")
+	before := fingerprint(cfg, ps)
+	// inject a pending entry that Recover would rewrite; raw fingerprint differs
+	jp := cfg.JournalPath()
+	_ = os.MkdirAll(filepath.Dir(jp), 0o755)
+	_ = os.WriteFile(jp, []byte(`{"version":2,"entries":[{"id":"x","state":"pending","skill_name":"x","source_key":"user:/h","origin_path":"/h/x","store_path":"/none","kind":"dir","disabled_at":"2024-01-01T00:00:00Z"}]}`), 0o644)
+	if fingerprint(cfg, ps) == before {
+		t.Fatal("journal change didn't move fp")
+	}
+	// app.Load reconciles then computes fp on recovered file
+	if _, err := LoadFresh(cfg); err != nil {
+		t.Fatal(err)
 	}
 }

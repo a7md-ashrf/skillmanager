@@ -130,7 +130,9 @@ why scans are cached for **9 hours** in `~/.cache/skillmanager/scan.json`. Press
 `r` (or pass `--refresh`) to replace the cache with a fresh walk; `scan` scans by
 default and `scan --cached` prints the cached snapshot without touching disk. The
 cache is dropped automatically when your config, provider table or journal
-changes.
+changes, and when a known source root or `SKILL.md` changes (mtime+size) or a
+source is added/removed; only the 9h TTL + `r`/`--refresh` cover anything mtime
+can't see.
 
 ## Configuration
 
